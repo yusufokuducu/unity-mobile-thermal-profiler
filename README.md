@@ -1,8 +1,8 @@
-# Unity Mobile Thermal, Frame-Pacing & TBDR Bandwidth Profiler (`v2.0.0`)
+# Unity Mobile Thermal, Frame-Pacing & TBDR Bandwidth Profiler (`v2.0.1`)
 
 [![CI](https://github.com/yusufokuducu/unity-mobile-thermal-profiler/actions/workflows/ci.yml/badge.svg)](https://github.com/yusufokuducu/unity-mobile-thermal-profiler/actions/workflows/ci.yml)
 [![Unity 2022.3+ | Unity 6](https://img.shields.io/badge/Unity-2022.3%2B%20%7C%20Unity%206000.6-black?logo=unity)](https://unity.com)
-[![Version](https://img.shields.io/badge/version-2.0.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.1-brightgreen.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Zero-allocation hardware thermal telemetry (**Android ADPF**, **iOS `NSProcessInfo.thermalState`**, **Adaptive Performance**), **1% / 0.1% low frame-pacing & OLS DVFS drift analyzer**, **TBDR GPU (`Mali` / `Adreno` / `Apple`) `Memoryless` & live `UniversalRenderPipelineAsset` bandwidth auto-tuner**, **ASTC mobile texture auditor**, **virtualized UI Toolkit + `Painter2D` sparkline dashboard**, and **dual-channel Live MCP Server** for Unity.

@@ -351,7 +351,10 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
 
             WriteBoolMember(asset, t, flags, "supportsCameraDepthTexture", "m_RequireDepthTexture", depthTex);
             WriteBoolMember(asset, t, flags, "supportsCameraOpaqueTexture", "m_RequireOpaqueTexture", opaqueTex);
-            WriteIntOrEnumMember(asset, t, flags, "mainLightShadowmapResolution", "m_MainLightShadowmapResolution", shadowRes);
+
+            // Never write 0 into ShadowResolution enum when main light shadows are disabled.
+            if (shadowRes > 0)
+                WriteIntOrEnumMember(asset, t, flags, "mainLightShadowmapResolution", "m_MainLightShadowmapResolution", shadowRes);
         }
 
         private static bool ReadBoolMember(object obj, Type t, BindingFlags flags, string propName, string fieldName, bool fallback)

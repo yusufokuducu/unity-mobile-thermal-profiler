@@ -22,6 +22,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
             public int m_MSAA = 4;
             public bool m_RequireDepthTexture = true;
             public bool m_RequireOpaqueTexture = true;
+            public bool m_MainLightShadowsSupported = true;
             public int m_MainLightShadowmapResolution = 4096;
 
             protected override RenderPipeline CreatePipeline() => null;
@@ -552,6 +553,65 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
                 UnityEngine.Object.DestroyImmediate(rt1);
                 UnityEngine.Object.DestroyImmediate(rt2);
                 UnityEngine.Object.DestroyImmediate(win);
+            }
+        }
+
+        [Test]
+        public void PortraitDepthRtUirAtlasAndDisabledShadowAutoTune_AreHandledCorrectly()
+        {
+            // 1. Portrait mobile resolution (810x1755) must flag & auto-fix persistent depth store
+            RenderTextureBandwidthFinding portraitDepth = TbdrBandwidthAuditor.AnalyzeRenderTexture(
+                "_CameraDepthAttachment_810x1755",
+                810, 1755, 1,
+                GraphicsFormat.None,
+                GraphicsFormat.D24_UNorm_S8_UInt,
+                bindMultisampled: false,
+                autoGenMips: false,
+                memorylessMode: RenderTextureMemoryless.None);
+
+            Assert.IsTrue(portraitDepth.hasDepthStorePenalty);
+            StringAssert.Contains("DEPTH STORE HAZARD", portraitDepth.recommendation);
+
+            var portraitRt = new RenderTexture(810, 1755, 24, GraphicsFormat.R8G8B8A8_UNorm)
+            {
+                name = "PortraitCameraTarget",
+                memorylessMode = RenderTextureMemoryless.None
+            };
+            var uirAtlasRt = new RenderTexture(256, 256, 0, GraphicsFormat.R8G8B8A8_SRGB)
+            {
+                name = "UIR Dynamic Atlas Page 9"
+            };
+            var mockUrp = ScriptableObject.CreateInstance<MockUniversalRenderPipelineAsset>();
+            mockUrp.m_SupportsHDR = true;
+            mockUrp.m_HDRColorBufferPrecision = 0;
+            mockUrp.m_MSAA = 1;
+            mockUrp.m_RequireDepthTexture = true;
+            mockUrp.m_RequireOpaqueTexture = false;
+            mockUrp.m_MainLightShadowsSupported = false;
+            mockUrp.m_MainLightShadowmapResolution = 2048;
+
+            bool prevFrameTiming = PlayerSettings.enableFrameTimingStats;
+            try
+            {
+                Assert.IsTrue(TbdrBandwidthAuditor.IsEditorInternalRenderTexture(uirAtlasRt));
+
+                RenderTextureAutoFixReport fix = MobileThermalProfilerMcpBridge.AutoFixRenderTextures(new[] { portraitRt });
+                Assert.AreEqual(1, fix.modifiedCount);
+                Assert.AreNotEqual(RenderTextureMemoryless.None, portraitRt.memorylessMode & RenderTextureMemoryless.Depth);
+
+                UrpPipelineAutoTuneReport tune = MobileUrpAndAstcAuditor.AutoTuneActiveUrpAsset(
+                    MobileSoCTier.EntryLevelBudget, mockUrp);
+                Assert.IsTrue(tune.modified);
+                Assert.IsFalse(mockUrp.m_RequireDepthTexture);
+                // Must NOT corrupt ShadowResolution enum to 0 when main light shadows are disabled!
+                Assert.AreEqual(2048, mockUrp.m_MainLightShadowmapResolution);
+            }
+            finally
+            {
+                PlayerSettings.enableFrameTimingStats = prevFrameTiming;
+                UnityEngine.Object.DestroyImmediate(portraitRt);
+                UnityEngine.Object.DestroyImmediate(uirAtlasRt);
+                UnityEngine.Object.DestroyImmediate(mockUrp);
             }
         }
     }

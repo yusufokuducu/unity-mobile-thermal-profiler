@@ -80,6 +80,8 @@ namespace YusufOkuducu.MobileThermalProfiler
             "Hidden/",
             "Internal-",
             "UIRAtlas",
+            "UIR ",
+            "UIElements",
             "PlayModeView",
             "Editor",
             "Picking",
@@ -256,7 +258,7 @@ namespace YusufOkuducu.MobileThermalProfiler
             {
                 rec = "HIGH BANDWIDTH: 64-bit+ HDR format detected. Use B10G11R11_UFloatPack32 (R11G11B10) on Mobile to cut color bandwidth by 50%.";
             }
-            else if (hasPersistentDepth && safeW >= 1280)
+            else if (hasPersistentDepth && Math.Max(safeW, safeH) >= 1280)
             {
                 rec = "DEPTH STORE HAZARD: Large RenderTexture allocates a persistent Depth/Stencil buffer. Set memorylessMode |= RenderTextureMemoryless.Depth or use RenderBufferStoreAction.DontCare.";
             }

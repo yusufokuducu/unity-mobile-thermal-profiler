@@ -152,7 +152,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 bool needsMipFix = rt.useMipMap && rt.autoGenerateMips;
                 bool needsDepthMemorylessFix =
                     TbdrBandwidthAuditor.GetBytesPerPixel(rt.depthStencilFormat) > 0 &&
-                    rt.width >= 1280 &&
+                    Math.Max(rt.width, rt.height) >= 1280 &&
                     (rt.memorylessMode & RenderTextureMemoryless.Depth) == 0;
 
                 if (!needsMsaaFix && !needsHdrFix && !needsMipFix && !needsDepthMemorylessFix)
