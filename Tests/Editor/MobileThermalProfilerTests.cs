@@ -396,7 +396,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
         }
 
         [Test]
-        public async Task McpBridge_And_LoopbackHttpServer_EnforceProtocolNotificationsAndSecurity()
+        public void McpBridge_And_LoopbackHttpServer_EnforceProtocolNotificationsAndSecurity()
         {
             string initRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""id"":1,""method"":""initialize""}");
@@ -422,49 +422,48 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
                 @"{""jsonrpc"":""2.0"",""id"":13,""method"":""tools/call"",""params"":{""name"":""thermal_profiler.audit_astc_textures"",""arguments"":{""rootDirectory"":""../../etc""}}}");
             StringAssert.Contains("-32602", traversalRes);
 
-            // Live Loopback HTTP Server security & JSON-RPC round-trip
-            using (var server = new MobileThermalMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
+            // Live Loopback HTTP Server security & JSON-RPC round-trip (NUnit 3.5 void-compatible)
+            Task.Run(async () =>
             {
-                server.Start(0, "secret-session-token-123");
-                using (var http = new HttpClient())
+                using (var server = new MobileThermalMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
                 {
-                    // 1. Missing token -> 401 Unauthorized
-                    var unauthResp = await http.PostAsync(
-                        server.EndpointUrl,
-                        new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
-                    Assert.AreEqual(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
-
-                    // 2. Untrusted Origin -> 403 Forbidden
-                    var badOriginReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                    server.Start(0, "secret-session-token-123");
+                    using (var http = new HttpClient())
                     {
-                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json")
-                    };
-                    badOriginReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
-                    badOriginReq.Headers.Add("Origin", "https://evil.example.com");
-                    var badOriginResp = await http.SendAsync(badOriginReq);
-                    Assert.AreEqual(HttpStatusCode.Forbidden, badOriginResp.StatusCode);
+                        var unauthResp = await http.PostAsync(
+                            server.EndpointUrl,
+                            new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
+                        Assert.AreEqual(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
 
-                    // 3. Valid authenticated notification -> 202 Accepted
-                    var notifReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
-                    {
-                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""method"":""notifications/initialized""}", Encoding.UTF8, "application/json")
-                    };
-                    notifReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
-                    var notifHttpResp = await http.SendAsync(notifReq);
-                    Assert.AreEqual(HttpStatusCode.Accepted, notifHttpResp.StatusCode);
+                        var badOriginReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                        {
+                            Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json")
+                        };
+                        badOriginReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
+                        badOriginReq.Headers.Add("Origin", "https://evil.example.com");
+                        var badOriginResp = await http.SendAsync(badOriginReq);
+                        Assert.AreEqual(HttpStatusCode.Forbidden, badOriginResp.StatusCode);
 
-                    // 4. Valid authenticated tools/list -> 200 OK
-                    var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
-                    {
-                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":2,""method"":""tools/list""}", Encoding.UTF8, "application/json")
-                    };
-                    okReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
-                    var okResp = await http.SendAsync(okReq);
-                    Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
-                    string body = await okResp.Content.ReadAsStringAsync();
-                    StringAssert.Contains("thermal_profiler.audit_astc_textures", body);
+                        var notifReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                        {
+                            Content = new StringContent(@"{""jsonrpc"":""2.0"",""method"":""notifications/initialized""}", Encoding.UTF8, "application/json")
+                        };
+                        notifReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
+                        var notifHttpResp = await http.SendAsync(notifReq);
+                        Assert.AreEqual(HttpStatusCode.Accepted, notifHttpResp.StatusCode);
+
+                        var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                        {
+                            Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":2,""method"":""tools/list""}", Encoding.UTF8, "application/json")
+                        };
+                        okReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
+                        var okResp = await http.SendAsync(okReq);
+                        Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
+                        string body = await okResp.Content.ReadAsStringAsync();
+                        StringAssert.Contains("thermal_profiler.audit_astc_textures", body);
+                    }
                 }
-            }
+            }).GetAwaiter().GetResult();
         }
 
         [Test]
