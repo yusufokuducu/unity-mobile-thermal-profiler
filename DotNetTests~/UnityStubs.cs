@@ -1,12 +1,32 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 
 namespace UnityEngine
 {
+    [Flags]
+    public enum HideFlags
+    {
+        None = 0,
+        HideAndDontSave = 61
+    }
+
+    [Flags]
+    public enum RenderTextureMemoryless
+    {
+        None = 0,
+        Color = 1,
+        Depth = 2,
+        MSAA = 4
+    }
+
     public class Object
     {
         public string name { get; set; } = string.Empty;
+        public HideFlags hideFlags { get; set; }
+        public static void DestroyImmediate(Object obj) { }
         public static T FindFirstObjectByType<T>() where T : Object => null;
+        public static T FindAnyObjectByType<T>() where T : Object => null;
     }
 
     public class ScriptableObject : Object
@@ -28,16 +48,46 @@ namespace UnityEngine
         public T AddComponent<T>() where T : Component, new() => new T { gameObject = this };
     }
 
-    public sealed class RenderTexture : Object
+    public class Texture : Object
     {
         public int width { get; set; }
         public int height { get; set; }
+    }
+
+    public sealed class Texture2D : Texture
+    {
+        public Texture2D(int width, int height)
+        {
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    public sealed class RenderTexture : Texture
+    {
+        private bool _created;
         public int antiAliasing { get; set; } = 1;
         public Experimental.Rendering.GraphicsFormat graphicsFormat { get; set; }
         public Experimental.Rendering.GraphicsFormat depthStencilFormat { get; set; }
+        public RenderTextureMemoryless memorylessMode { get; set; }
         public bool bindTextureMS { get; set; }
         public bool useMipMap { get; set; }
         public bool autoGenerateMips { get; set; }
+
+        public RenderTexture(int width, int height, int depth, Experimental.Rendering.GraphicsFormat format)
+        {
+            this.width = width;
+            this.height = height;
+            graphicsFormat = format;
+            if (depth >= 24)
+                depthStencilFormat = Experimental.Rendering.GraphicsFormat.D24_UNorm_S8_UInt;
+            else if (depth >= 16)
+                depthStencilFormat = Experimental.Rendering.GraphicsFormat.D16_UNorm;
+        }
+
+        public bool Create() { _created = true; return true; }
+        public void Release() { _created = false; }
+        public bool IsCreated() => _created;
     }
 
     public static class Resources
@@ -92,8 +142,10 @@ namespace UnityEngine
     public static class Mathf
     {
         public static int Clamp(int value, int min, int max) => value < min ? min : (value > max ? max : value);
+        public static float Clamp(float value, float min, float max) => value < min ? min : (value > max ? max : value);
         public static float Clamp01(float value) => value < 0f ? 0f : (value > 1f ? 1f : value);
         public static int CeilToInt(float f) => (int)Math.Ceiling(f);
+        public static int RoundToInt(float f) => (int)Math.Round(f);
         public static float Sqrt(float f) => (float)Math.Sqrt(f);
         public static float Max(float a, float b) => a > b ? a : b;
         public static int Max(int a, int b) => a > b ? a : b;
@@ -109,11 +161,26 @@ namespace UnityEngine
     public static class Application
     {
         public static bool isPlaying => false;
+        public static bool isBatchMode => false;
+        public static int targetFrameRate { get; set; } = 60;
+    }
+
+    public static class Screen
+    {
+        public static int width => 2400;
+        public static int height => 1080;
+    }
+
+    public static class QualitySettings
+    {
+        public static int antiAliasing { get; set; } = 4;
     }
 
     public static class Debug
     {
         public static void Log(object message) { }
+        public static void LogWarning(object message) { }
+        public static void LogError(object message) { }
     }
 
     public struct FrameTiming
@@ -172,6 +239,20 @@ namespace UnityEngine
     }
 }
 
+namespace UnityEngine.SceneManagement
+{
+    public struct Scene
+    {
+        public string name { get; set; }
+    }
+
+    public static class SceneManager
+    {
+        public static event Action<Scene, Scene> activeSceneChanged;
+        public static void RaiseActiveSceneChangedForTest(Scene prev, Scene next) => activeSceneChanged?.Invoke(prev, next);
+    }
+}
+
 namespace UnityEngine.Profiling
 {
     public static class Profiler
@@ -210,16 +291,92 @@ namespace UnityEngine.Experimental.Rendering
     }
 }
 
-namespace UnityEngine.Rendering { }
+namespace UnityEngine.Rendering
+{
+    public abstract class RenderPipeline
+    {
+        protected virtual void Render(object context, UnityEngine.Object[] cameras) { }
+    }
+
+    public abstract class RenderPipelineAsset : ScriptableObject
+    {
+        protected abstract RenderPipeline CreatePipeline();
+    }
+
+    public static class GraphicsSettings
+    {
+        public static RenderPipelineAsset currentRenderPipeline { get; set; }
+    }
+}
+
+namespace Unity.Pipeline.Commands
+{
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class CliCommandAttribute : Attribute
+    {
+        public bool MainThreadRequired { get; set; } = true;
+        public string[] Tags { get; set; }
+        public CliCommandAttribute(string name, string description = "") { }
+        public CliCommandAttribute(string group, string name, string description = "") { }
+    }
+
+    [AttributeUsage(AttributeTargets.Parameter)]
+    public sealed class CliArgAttribute : Attribute
+    {
+        public bool Required { get; set; }
+        public CliArgAttribute(string name, string description = "") { }
+    }
+}
 
 namespace UnityEditor
 {
     public enum MessageType { None, Info, Warning, Error }
 
+    public enum TextureImporterFormat
+    {
+        Automatic = -1,
+        RGBA32 = 4,
+        ASTC_6x6 = 48,
+        ASTC_8x8 = 50
+    }
+
+    public sealed class TextureImporterPlatformSettings
+    {
+        public bool overridden { get; set; }
+        public TextureImporterFormat format { get; set; } = TextureImporterFormat.Automatic;
+    }
+
+    public class AssetImporter : UnityEngine.Object
+    {
+        public static AssetImporter GetAtPath(string path) => null;
+    }
+
+    public sealed class TextureImporter : AssetImporter
+    {
+        public bool mipmapEnabled { get; set; } = true;
+        public TextureImporterPlatformSettings GetPlatformTextureSettings(string platform) => new TextureImporterPlatformSettings();
+    }
+
     [AttributeUsage(AttributeTargets.Method)]
     public sealed class MenuItem : Attribute
     {
         public MenuItem(string itemName) { }
+    }
+
+    public static class EditorApplication
+    {
+        public static Action update;
+        public static void Exit(int returnValue) { }
+    }
+
+    public static class AssemblyReloadEvents
+    {
+        public static Action beforeAssemblyReload;
+    }
+
+    public static class PlayerSettings
+    {
+        public static bool enableFrameTimingStats { get; set; }
     }
 
     public class EditorWindow : UnityEngine.ScriptableObject
@@ -229,6 +386,11 @@ namespace UnityEditor
         public static T GetWindow<T>(string title) where T : EditorWindow, new() => new T();
         public void Show() { }
         public void Repaint() { }
+    }
+
+    public static class EditorGUIUtility
+    {
+        public static bool isProSkin => true;
     }
 
     public static class EditorStyles
@@ -260,6 +422,17 @@ namespace UnityEditor
         public static bool DisplayDialog(string title, string message, string ok) => true;
         public static string SaveFilePanel(string title, string directory, string defaultName, string extension) => string.Empty;
         public static void RevealInFinder(string path) { }
+        public static void SetDirty(UnityEngine.Object target) { }
+        public static bool IsPersistent(UnityEngine.Object target) => false;
+    }
+
+    public static class AssetDatabase
+    {
+        public static string[] FindAssets(string filter) => Array.Empty<string>();
+        public static string[] FindAssets(string filter, string[] searchInFolders) => Array.Empty<string>();
+        public static string GUIDToAssetPath(string guid) => string.Empty;
+        public static T LoadAssetAtPath<T>(string assetPath) where T : UnityEngine.Object => null;
+        public static string GetAssetPath(UnityEngine.Object assetObject) => string.Empty;
     }
 
     public static class Selection
@@ -270,6 +443,7 @@ namespace UnityEditor
     public static class Undo
     {
         public static void RegisterCreatedObjectUndo(UnityEngine.Object obj, string name) { }
+        public static void RecordObject(UnityEngine.Object obj, string name) { }
     }
 }
 
@@ -281,6 +455,34 @@ namespace UnityEngine.UIElements
     public enum Wrap { NoWrap, Wrap, WrapReverse }
     public enum WhiteSpace { Normal, NoWrap }
     public enum HelpBoxMessageType { None, Info, Warning, Error }
+    public enum CollectionVirtualizationMethod { FixedHeight, DynamicHeight }
+    public enum SelectionType { None, Single, Multiple }
+    public enum AlternatingRowBackground { None, ContentOnly, All }
+
+    public sealed class StyleSheet : UnityEngine.ScriptableObject { }
+
+    public sealed class VisualElementStyleSheetSet
+    {
+        public void Add(StyleSheet styleSheet) { }
+    }
+
+    public sealed class Painter2D
+    {
+        public float lineWidth { get; set; }
+        public UnityEngine.Color strokeColor { get; set; }
+        public UnityEngine.Color fillColor { get; set; }
+        public void BeginPath() { }
+        public void MoveTo(UnityEngine.Vector2 pos) { }
+        public void LineTo(UnityEngine.Vector2 pos) { }
+        public void ClosePath() { }
+        public void Stroke() { }
+        public void Fill() { }
+    }
+
+    public sealed class MeshGenerationContext
+    {
+        public Painter2D painter2D { get; } = new Painter2D();
+    }
 
     public struct Length
     {
@@ -358,13 +560,50 @@ namespace UnityEngine.UIElements
     public class VisualElement
     {
         private readonly List<VisualElement> _children = new List<VisualElement>();
+        private readonly HashSet<string> _classes = new HashSet<string>(StringComparer.Ordinal);
         public string name { get; set; } = string.Empty;
         public string tooltip { get; set; } = string.Empty;
+        public UnityEngine.Rect contentRect { get; set; } = new UnityEngine.Rect(0, 0, 320, 64);
+        public Action<MeshGenerationContext> generateVisualContent { get; set; }
+        public VisualElementStyleSheetSet styleSheets { get; } = new VisualElementStyleSheetSet();
         public IStyle style { get; } = new IStyle();
         public int childCount => _children.Count;
         public IReadOnlyList<VisualElement> Children => _children;
         public void Add(VisualElement child) { if (child != null) _children.Add(child); }
         public void Clear() => _children.Clear();
+        public void AddToClassList(string className) { if (!string.IsNullOrEmpty(className)) _classes.Add(className); }
+        public bool ClassListContains(string className) => _classes.Contains(className);
+        public void MarkDirtyRepaint() { }
+    }
+
+    public sealed class Column
+    {
+        public string name { get; set; }
+        public string title { get; set; }
+        public Length width { get; set; }
+        public Length minWidth { get; set; }
+        public bool stretchable { get; set; }
+        public Func<VisualElement> makeCell { get; set; }
+        public Action<VisualElement, int> bindCell { get; set; }
+    }
+
+    public sealed class Columns
+    {
+        private readonly List<Column> _cols = new List<Column>();
+        public int Count => _cols.Count;
+        public Column this[int index] => _cols[index];
+        public void Add(Column c) { if (c != null) _cols.Add(c); }
+    }
+
+    public class MultiColumnListView : VisualElement
+    {
+        public float fixedItemHeight { get; set; } = 24f;
+        public CollectionVirtualizationMethod virtualizationMethod { get; set; }
+        public SelectionType selectionType { get; set; }
+        public AlternatingRowBackground showAlternatingRowBackgrounds { get; set; }
+        public Columns columns { get; } = new Columns();
+        public IList itemsSource { get; set; }
+        public void Rebuild() { }
     }
 
     public class Label : VisualElement

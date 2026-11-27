@@ -24,10 +24,12 @@ namespace YusufOkuducu.MobileThermalProfiler
         public int antiAliasing;
         public GraphicsFormat colorFormat;
         public GraphicsFormat depthStencilFormat;
+        public RenderTextureMemoryless memorylessMode;
         public float estimatedTileStoreMegabytesPerFrame;
         public float estimatedDramPowerMilliwattsAt60Fps;
         public bool hasUnresolvedMultisamplePenalty;
         public bool hasDepthStorePenalty;
+        public bool isDepthMemoryless;
         public string recommendation;
     }
 
@@ -50,6 +52,7 @@ namespace YusufOkuducu.MobileThermalProfiler
     public sealed class TbdrAuditReport
     {
         public int totalRenderTexturesAudited;
+        public int skippedEditorInternalCount;
         public float estimatedTotalBandwidthGbpsAt60Fps;
         public float estimatedTotalBandwidthGbpsAt120Fps;
         public float estimatedDramPowerMilliwattsAt60Fps;
@@ -67,10 +70,80 @@ namespace YusufOkuducu.MobileThermalProfiler
         // Industry-average external LPDDR4X/LPDDR5 energy cost: ~105 picojoules per byte (~107.5 mW per GB/s)
         private const float DramMilliwattsPerGbps = 107.5f;
 
-        public static TbdrAuditReport AuditActiveRenderTextures()
+        private static readonly string[] EditorInternalNamePrefixes =
         {
-            RenderTexture[] textures = Resources.FindObjectsOfTypeAll<RenderTexture>();
-            return AuditRenderTextures(textures);
+            "SceneCamera",
+            "SceneView",
+            "GameView",
+            "Preview",
+            "GUI",
+            "Hidden/",
+            "Internal-",
+            "UIRAtlas",
+            "PlayModeView",
+            "Editor",
+            "Picking",
+            "Gizmo",
+            "ObjectSelector",
+            "Curve"
+        };
+
+        public static TbdrAuditReport AuditActiveRenderTextures(bool includeEditorInternal = false)
+        {
+            RenderTexture[] allTextures = Resources.FindObjectsOfTypeAll<RenderTexture>();
+            if (allTextures == null || allTextures.Length == 0)
+                return new TbdrAuditReport();
+
+            if (includeEditorInternal)
+                return AuditRenderTextures(allTextures);
+
+            var filtered = new List<RenderTexture>(allTextures.Length);
+            int skippedInternal = 0;
+            for (int i = 0; i < allTextures.Length; i++)
+            {
+                RenderTexture rt = allTextures[i];
+                if (rt == null) continue;
+                if (IsEditorInternalRenderTexture(rt))
+                {
+                    skippedInternal++;
+                    continue;
+                }
+                filtered.Add(rt);
+            }
+
+            TbdrAuditReport report = AuditRenderTextures(filtered);
+            report.skippedEditorInternalCount = skippedInternal;
+            return report;
+        }
+
+        /// <summary>
+        /// Identifies Unity Editor internal SceneView, GameView, UIElements atlas, and Inspector preview RenderTextures
+        /// so auditing or auto-fixing never pollutes metrics or corrupts Editor viewports.
+        /// </summary>
+        public static bool IsEditorInternalRenderTexture(RenderTexture rt)
+        {
+            if (rt == null)
+                return true;
+
+            string rtName = rt.name;
+            if (!string.IsNullOrEmpty(rtName))
+            {
+                for (int i = 0; i < EditorInternalNamePrefixes.Length; i++)
+                {
+                    if (rtName.StartsWith(EditorInternalNamePrefixes[i], StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+#if UNITY_EDITOR
+            if (!Application.isPlaying &&
+                (rt.hideFlags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave &&
+                !UnityEditor.EditorUtility.IsPersistent(rt))
+            {
+                return true;
+            }
+#endif
+            return false;
         }
 
         public static TbdrAuditReport AuditRenderTextures(IReadOnlyList<RenderTexture> textures)
@@ -96,7 +169,8 @@ namespace YusufOkuducu.MobileThermalProfiler
                     rt.graphicsFormat,
                     rt.depthStencilFormat,
                     rt.bindTextureMS,
-                    rt.useMipMap && rt.autoGenerateMips);
+                    rt.useMipMap && rt.autoGenerateMips,
+                    rt.memorylessMode);
 
                 totalMbPerFrame += finding.estimatedTileStoreMegabytesPerFrame;
                 report.findings.Add(finding);
@@ -123,6 +197,29 @@ namespace YusufOkuducu.MobileThermalProfiler
             bool bindMultisampled,
             bool autoGenMips)
         {
+            return AnalyzeRenderTexture(
+                name,
+                width,
+                height,
+                msaaSamples,
+                colorFormat,
+                depthFormat,
+                bindMultisampled,
+                autoGenMips,
+                RenderTextureMemoryless.None);
+        }
+
+        public static RenderTextureBandwidthFinding AnalyzeRenderTexture(
+            string name,
+            int width,
+            int height,
+            int msaaSamples,
+            GraphicsFormat colorFormat,
+            GraphicsFormat depthFormat,
+            bool bindMultisampled,
+            bool autoGenMips,
+            RenderTextureMemoryless memorylessMode)
+        {
             int safeW = Math.Max(0, width);
             int safeH = Math.Max(0, height);
             int safeMsaa = Math.Max(1, msaaSamples);
@@ -131,36 +228,39 @@ namespace YusufOkuducu.MobileThermalProfiler
             int colorBytesPerPixel = GetBytesPerPixel(colorFormat);
             int depthBytesPerPixel = GetBytesPerPixel(depthFormat);
 
-            // On TBDR GPUs, resolved color write costs 1x colorBytesPerPixel.
-            // However, if bindTextureMS is true or MSAA isn't resolved in tile memory, it flushes all samples to DRAM!
-            int effectiveColorMultiplier = (bindMultisampled && safeMsaa > 1) ? safeMsaa : 1;
-            long colorWriteBytes = pixels * colorBytesPerPixel * effectiveColorMultiplier;
+            bool isColorMemoryless = (memorylessMode & RenderTextureMemoryless.Color) != 0;
+            bool isDepthMemoryless = (memorylessMode & RenderTextureMemoryless.Depth) != 0;
+            bool isMsaaMemoryless = (memorylessMode & RenderTextureMemoryless.MSAA) != 0;
 
-            // Depth buffer stored back to system RAM instead of Memoryless/Discard costs full depth write + read
-            bool hasDepth = depthBytesPerPixel > 0 && pixels > 0;
-            long depthTrafficBytes = hasDepth ? pixels * depthBytesPerPixel : 0;
+            bool unresolvedMsaaFlush = bindMultisampled && safeMsaa > 1 && !isMsaaMemoryless;
+            int effectiveColorMultiplier = unresolvedMsaaFlush ? safeMsaa : 1;
+            long colorWriteBytes = isColorMemoryless ? 0 : (pixels * colorBytesPerPixel * effectiveColorMultiplier);
 
-            // Mipmap generation forces an extra full read + 1/3 write pass in external DRAM
-            long mipTrafficBytes = (autoGenMips && pixels > 0) ? (pixels * colorBytesPerPixel * 4) / 3 : 0;
+            bool hasPersistentDepth = depthBytesPerPixel > 0 && pixels > 0 && !isDepthMemoryless;
+            long depthTrafficBytes = hasPersistentDepth ? pixels * depthBytesPerPixel : 0;
+
+            long mipTrafficBytes = (autoGenMips && pixels > 0 && !isColorMemoryless)
+                ? (pixels * colorBytesPerPixel * 4) / 3
+                : 0;
 
             float totalMegabytes = (colorWriteBytes + depthTrafficBytes + mipTrafficBytes) / (1024f * 1024f);
             float gbpsAt60 = (totalMegabytes * 60f) / 1024f;
             float powerMwAt60 = gbpsAt60 * DramMilliwattsPerGbps;
 
             string rec = "Optimal tile local configuration.";
-            if (bindMultisampled && safeMsaa > 1)
+            if (unresolvedMsaaFlush)
             {
-                rec = "CRITICAL: bindTextureMS forces full MSAA sample flush from on-chip tile memory to DRAM. Disable bindTextureMS to resolve on-chip.";
+                rec = "CRITICAL: bindTextureMS forces full MSAA sample flush from on-chip tile memory to DRAM. Disable bindTextureMS or enable RenderTextureMemoryless.MSAA to resolve on-chip.";
             }
-            else if (colorBytesPerPixel >= 8)
+            else if (!isColorMemoryless && colorBytesPerPixel >= 8)
             {
                 rec = "HIGH BANDWIDTH: 64-bit+ HDR format detected. Use B10G11R11_UFloatPack32 (R11G11B10) on Mobile to cut color bandwidth by 50%.";
             }
-            else if (hasDepth && safeW >= 1280)
+            else if (hasPersistentDepth && safeW >= 1280)
             {
-                rec = "DEPTH STORE HAZARD: Large RenderTexture allocates a persistent Depth/Stencil buffer. Mark depth as Memoryless or use RenderBufferStoreAction.DontCare.";
+                rec = "DEPTH STORE HAZARD: Large RenderTexture allocates a persistent Depth/Stencil buffer. Set memorylessMode |= RenderTextureMemoryless.Depth or use RenderBufferStoreAction.DontCare.";
             }
-            else if (autoGenMips)
+            else if (autoGenMips && !isColorMemoryless)
             {
                 rec = "MIPMAP BANDWIDTH: autoGenerateMips causes extra DRAM read/write passes every frame.";
             }
@@ -173,10 +273,12 @@ namespace YusufOkuducu.MobileThermalProfiler
                 antiAliasing = safeMsaa,
                 colorFormat = colorFormat,
                 depthStencilFormat = depthFormat,
+                memorylessMode = memorylessMode,
                 estimatedTileStoreMegabytesPerFrame = totalMegabytes,
                 estimatedDramPowerMilliwattsAt60Fps = powerMwAt60,
-                hasUnresolvedMultisamplePenalty = bindMultisampled && safeMsaa > 1,
-                hasDepthStorePenalty = hasDepth,
+                hasUnresolvedMultisamplePenalty = unresolvedMsaaFlush,
+                hasDepthStorePenalty = hasPersistentDepth,
+                isDepthMemoryless = isDepthMemoryless,
                 recommendation = rec
             };
         }
@@ -206,7 +308,6 @@ namespace YusufOkuducu.MobileThermalProfiler
             var advice = new List<string>(4);
             float totalMb = 0f;
 
-            // 1. Base Color Tile Store + Final Blit/Compositing Read
             float baseColorMb = (pixels * colorBpp * 2f) / (1024f * 1024f);
             totalMb += baseColorMb;
             breakdown.Add($"Main Camera Color Write + Display Read ({hdrOrLdrColorFormat}): {baseColorMb:F2} MB/frame");
@@ -216,17 +317,15 @@ namespace YusufOkuducu.MobileThermalProfiler
                 advice.Add("Switch URP HDR Color Buffer format from 64-bit R16G16B16A16_SFloat to 32-bit B10G11R11_UFloatPack32 to halve color bandwidth.");
             }
 
-            // 2. _CameraDepthTexture (Breaks single-pass tile residency or forces Depth resolve + read)
             if (cameraDepthTextureEnabled)
             {
-                int depthMultiplier = safeMsaa > 1 ? 3 : 2; // Depth prepass/resolve write + shader sample read
+                int depthMultiplier = safeMsaa > 1 ? 3 : 2;
                 float depthCopyMb = (pixels * 4f * depthMultiplier) / (1024f * 1024f);
                 totalMb += depthCopyMb;
                 breakdown.Add($"_CameraDepthTexture Resolve & Sample: {depthCopyMb:F2} MB/frame");
                 advice.Add("Disable Require Depth Texture on mobile URP cameras or use framebuffer fetch (subpass input) to keep depth in on-chip tile SRAM.");
             }
 
-            // 3. _CameraOpaqueTexture (Forces mid-frame tile flush, downsample copy, and reload!)
             if (cameraOpaqueTextureEnabled)
             {
                 float opaqueCopyMb = (pixels * colorBpp * 2.25f) / (1024f * 1024f);
@@ -235,16 +334,14 @@ namespace YusufOkuducu.MobileThermalProfiler
                 advice.Add("Avoid _CameraOpaqueTexture on TBDR GPUs; it splits the render pass and forces a full tile flush + reload from external DRAM.");
             }
 
-            // 4. Shadowmap Atlas Write + PCF Read
             if (shadowmapResolution > 0)
             {
                 long shadowPixels = (long)shadowmapResolution * shadowmapResolution;
-                float shadowMb = (shadowPixels * 2f * 2f) / (1024f * 1024f); // 16-bit depth write + PCF read
+                float shadowMb = (shadowPixels * 2f * 2f) / (1024f * 1024f);
                 totalMb += shadowMb;
                 breakdown.Add($"Shadowmap Atlas ({shadowmapResolution}x{shadowmapResolution}): {shadowMb:F2} MB/frame");
             }
 
-            // 5. Post-Processing Bloom Pyramid (Downsample + Upsample mip chain ~0.66x screen traffic)
             if (postProcessingBloomEnabled)
             {
                 float bloomMb = (pixels * colorBpp * 1.33f) / (1024f * 1024f);
@@ -331,22 +428,23 @@ namespace YusufOkuducu.MobileThermalProfiler
             if (report != null)
             {
                 sb.AppendLine("## 1. Allocated RenderTextures Audit");
-                sb.AppendLine($"- **RenderTextures Audited**: {report.totalRenderTexturesAudited}");
+                sb.AppendLine($"- **RenderTextures Audited**: {report.totalRenderTexturesAudited} (Skipped Editor Internal: {report.skippedEditorInternalCount})");
                 sb.AppendLine($"- **Est. DRAM Traffic @ 60 FPS**: {report.estimatedTotalBandwidthGbpsAt60Fps.ToString("F2", CultureInfo.InvariantCulture)} GB/s (~{report.estimatedDramPowerMilliwattsAt60Fps.ToString("F0", CultureInfo.InvariantCulture)} mW)");
                 sb.AppendLine($"- **Est. DRAM Traffic @ 120 FPS**: {report.estimatedTotalBandwidthGbpsAt120Fps.ToString("F2", CultureInfo.InvariantCulture)} GB/s (~{report.estimatedDramPowerMilliwattsAt120Fps.ToString("F0", CultureInfo.InvariantCulture)} mW)");
                 sb.AppendLine();
 
                 if (report.findings != null && report.findings.Count > 0)
                 {
-                    sb.AppendLine("| RenderTexture | Resolution | MSAA | Color Format | MB/Frame | Power @ 60FPS | Recommendation |");
-                    sb.AppendLine("|---|---|---:|---|---:|---:|---|");
+                    sb.AppendLine("| RenderTexture | Resolution | MSAA | Color Format | Memoryless | MB/Frame | Power @ 60FPS | Recommendation |");
+                    sb.AppendLine("|---|---|---:|---|---|---:|---:|---|");
                     for (int i = 0; i < report.findings.Count; i++)
                     {
                         var f = report.findings[i];
                         sb.Append("| `").Append(f.textureName).Append("` | ")
                           .Append(f.width).Append('x').Append(f.height).Append(" | ")
                           .Append(f.antiAliasing).Append("x | `")
-                          .Append(f.colorFormat).Append("` | ")
+                          .Append(f.colorFormat).Append("` | `")
+                          .Append(f.memorylessMode).Append("` | ")
                           .Append(f.estimatedTileStoreMegabytesPerFrame.ToString("F2", CultureInfo.InvariantCulture)).Append(" MB | ")
                           .Append(f.estimatedDramPowerMilliwattsAt60Fps.ToString("F0", CultureInfo.InvariantCulture)).Append(" mW | ")
                           .Append(f.recommendation).AppendLine(" |");

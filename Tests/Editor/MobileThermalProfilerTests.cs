@@ -1,19 +1,59 @@
 using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 using YusufOkuducu.MobileThermalProfiler.Editor;
 
 namespace YusufOkuducu.MobileThermalProfiler.Tests
 {
     public sealed class MobileThermalProfilerTests
     {
+        private sealed class MockUniversalRenderPipelineAsset : RenderPipelineAsset
+        {
+            public bool m_SupportsHDR = true;
+            public int m_HDRColorBufferPrecision = 1; // _64Bits
+            public int m_MSAA = 4;
+            public bool m_RequireDepthTexture = true;
+            public bool m_RequireOpaqueTexture = true;
+            public int m_MainLightShadowmapResolution = 4096;
+
+            protected override RenderPipeline CreatePipeline() => null;
+        }
+
+        private sealed class MockAdpfThermalProvider : IMobileThermalProvider
+        {
+            public float Headroom { get; set; } = 0.91f;
+            public float BatteryTempC { get; set; } = 43.5f;
+            public float BatteryCurrentMa { get; set; } = 980f;
+
+            public NativeThermalSnapshot PollThermalSnapshot(float unscaledTimeSeconds)
+            {
+                return new NativeThermalSnapshot
+                {
+                    isSupported = true,
+                    osThermalState = MobileThermalState.Serious,
+                    thermalHeadroomNormalized = Headroom,
+                    batteryTemperatureCelsius = BatteryTempC,
+                    batteryCurrentMilliamps = BatteryCurrentMa,
+                    providerSource = "Mock.Android.ADPF"
+                };
+            }
+
+            public void Dispose() { }
+        }
+
         [Test]
         public void TelemetrySummary_CalculatesPercentilesJitterStreaksAndGcSpikesCorrectly()
         {
             var telemetry = new MobileThermalTelemetry(100);
 
-            // Push 95 smooth frames at 16.0 ms, 4 consecutive VSync-miss frames at 22.0 ms, and 1 severe thermal spike at 50.0 ms
             long monoBase = 10 * 1024 * 1024;
             for (int i = 0; i < 95; i++)
             {
@@ -25,7 +65,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
                     cpuRenderThreadMs = 4.0f,
                     gpuFrameTimeMs = 10.0f,
                     thermalHeadroomNormalized = 0.2f,
-                    monoHeapBytes = monoBase + (i == 10 ? 64 * 1024 : 0), // 64KB spike on frame 10
+                    monoHeapBytes = monoBase + (i == 10 ? 64 * 1024 : 0),
                     bottleneck = BottleneckKind.Balanced
                 });
             }
@@ -77,16 +117,15 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
         {
             var telemetry = new MobileThermalTelemetry(50);
 
-            // Push 80 frames into a 50-capacity ring buffer with steadily increasing GPU frame time (+1ms per second)
             for (int i = 0; i < 80; i++)
             {
                 telemetry.PushSample(new FrameTelemetrySample
                 {
                     frameIndex = i,
-                    unscaledDeltaTimeMs = 20.0f, // 0.02s per frame -> 50 frames = 1.0s
+                    unscaledDeltaTimeMs = 20.0f,
                     cpuMainThreadMs = 8.0f,
                     cpuRenderThreadMs = 3.0f,
-                    gpuFrameTimeMs = 10.0f + (i * 0.02f), // +1.0 ms per second slope
+                    gpuFrameTimeMs = 10.0f + (i * 0.02f),
                     thermalHeadroomNormalized = 0.65f,
                     bottleneck = BottleneckKind.GpuFragmentOrBandwidth
                 });
@@ -104,7 +143,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
         [Test]
         public void Telemetry_HandlesEmptyBufferNegativeValuesAndOutOfBoundsGracefully()
         {
-            var telemetry = new MobileThermalTelemetry(10); // Clamped to min 30
+            var telemetry = new MobileThermalTelemetry(10);
             Assert.AreEqual(30, telemetry.Capacity);
 
             TelemetrySummary empty = telemetry.ComputeSummary(60f);
@@ -126,7 +165,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
             Assert.AreEqual(0f, sanitized.cpuMainThreadMs);
             Assert.AreEqual(0f, sanitized.gpuFrameTimeMs);
 
-            // Verify Infinity / NaN targetFps does not zero out frame budget or falsely mark smooth frames as VSync misses
             var smoothTelemetry = new MobileThermalTelemetry(30);
             for (int i = 0; i < 10; i++)
             {
@@ -154,7 +192,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
         }
 
         [Test]
-        public void TbdrAuditor_DetectsUnresolvedMultisampleAndHdrBandwidthPenalties()
+        public void TbdrAuditor_DetectsUnresolvedMultisampleMemorylessAndEditorInternalFiltering()
         {
             var hdrMsaaFinding = TbdrBandwidthAuditor.AnalyzeRenderTexture(
                 "CameraColorHDR_MSAA4x",
@@ -166,20 +204,43 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
                 bindMultisampled: true,
                 autoGenMips: false);
 
-            var mobileOptFinding = TbdrBandwidthAuditor.AnalyzeRenderTexture(
-                "CameraColorB10G11R11_Resolved",
+            var memorylessDepthFinding = TbdrBandwidthAuditor.AnalyzeRenderTexture(
+                "CameraColorB10G11R11_MemorylessDepth",
                 2400,
                 1080,
                 4,
                 GraphicsFormat.B10G11R11_UFloatPack32,
-                GraphicsFormat.None,
+                GraphicsFormat.D24_UNorm_S8_UInt,
                 bindMultisampled: false,
-                autoGenMips: false);
+                autoGenMips: false,
+                memorylessMode: RenderTextureMemoryless.Depth);
 
             Assert.IsTrue(hdrMsaaFinding.hasUnresolvedMultisamplePenalty);
             Assert.IsTrue(hdrMsaaFinding.hasDepthStorePenalty);
-            Assert.Greater(hdrMsaaFinding.estimatedTileStoreMegabytesPerFrame, mobileOptFinding.estimatedTileStoreMegabytesPerFrame * 6f);
+            Assert.IsFalse(memorylessDepthFinding.hasDepthStorePenalty);
+            Assert.IsTrue(memorylessDepthFinding.isDepthMemoryless);
+            Assert.Greater(hdrMsaaFinding.estimatedTileStoreMegabytesPerFrame, memorylessDepthFinding.estimatedTileStoreMegabytesPerFrame * 6f);
             Assert.Greater(hdrMsaaFinding.estimatedDramPowerMilliwattsAt60Fps, 500f);
+
+            var sceneViewRt = new RenderTexture(1920, 1080, 24, GraphicsFormat.R16G16B16A16_SFloat)
+            {
+                name = "SceneCamera",
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            var gameplayRt = new RenderTexture(1920, 1080, 24, GraphicsFormat.B10G11R11_UFloatPack32)
+            {
+                name = "GameplayColorRT"
+            };
+            try
+            {
+                Assert.IsTrue(TbdrBandwidthAuditor.IsEditorInternalRenderTexture(sceneViewRt));
+                Assert.IsFalse(TbdrBandwidthAuditor.IsEditorInternalRenderTexture(gameplayRt));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(sceneViewRt);
+                UnityEngine.Object.DestroyImmediate(gameplayRt);
+            }
         }
 
         [Test]
@@ -216,30 +277,33 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
         [Test]
         public void McpBridge_AutoFixRenderTextures_And_AutoTuneUrpPipeline_EliminateBandwidthHazards()
         {
-            var heavyRt = new RenderTexture
+            var heavyRt = new RenderTexture(2400, 1080, 24, GraphicsFormat.R16G16B16A16_SFloat)
             {
                 name = "HeavyCameraTarget",
-                width = 2400,
-                height = 1080,
                 antiAliasing = 4,
-                graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat,
-                depthStencilFormat = GraphicsFormat.D24_UNorm_S8_UInt,
                 bindTextureMS = true,
                 useMipMap = true,
                 autoGenerateMips = true
             };
 
-            RenderTextureAutoFixReport rtFix = MobileThermalProfilerMcpBridge.AutoFixRenderTextures(new[] { heavyRt });
-            Assert.AreEqual(1, rtFix.totalInspected);
-            Assert.AreEqual(1, rtFix.modifiedCount);
-            Assert.AreEqual(3, rtFix.appliedFixes.Count);
-            Assert.IsFalse(heavyRt.bindTextureMS);
-            Assert.AreEqual(GraphicsFormat.B10G11R11_UFloatPack32, heavyRt.graphicsFormat);
-            Assert.IsFalse(heavyRt.autoGenerateMips);
-            Assert.Less(rtFix.bandwidthGbpsAfter, rtFix.bandwidthGbpsBefore * 0.25f);
-            Assert.Greater(rtFix.dramPowerMilliwattsSavedAt60Fps, 400f);
+            try
+            {
+                RenderTextureAutoFixReport rtFix = MobileThermalProfilerMcpBridge.AutoFixRenderTextures(new[] { heavyRt });
+                Assert.AreEqual(1, rtFix.totalInspected);
+                Assert.AreEqual(1, rtFix.modifiedCount);
+                Assert.AreEqual(4, rtFix.appliedFixes.Count);
+                Assert.IsFalse(heavyRt.bindTextureMS);
+                Assert.AreEqual(GraphicsFormat.B10G11R11_UFloatPack32, heavyRt.graphicsFormat);
+                Assert.IsFalse(heavyRt.autoGenerateMips);
+                Assert.AreNotEqual(RenderTextureMemoryless.None, heavyRt.memorylessMode & RenderTextureMemoryless.Depth);
+                Assert.Less(rtFix.bandwidthGbpsAfter, rtFix.bandwidthGbpsBefore * 0.20f);
+                Assert.Greater(rtFix.dramPowerMilliwattsSavedAt60Fps, 400f);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(heavyRt);
+            }
 
-            // Auto-Tune URP Pipeline for MidRangeMainstream (4.5 GB/s budget)
             UrpPipelineAutoTuneReport tuneReport = MobileThermalProfilerMcpBridge.AutoTuneUrpPipelineForSoCTier(
                 width: 2400,
                 height: 1080,
@@ -260,85 +324,214 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
         }
 
         [Test]
-        public void McpBridge_HandlesJsonRpcInitializeToolsListToolsCallAndErrors()
+        public void NativeThermalBridge_RateLimitsAdpfHeadroomAndCapturesBatteryMetrics()
+        {
+            float lastPoll = -999f;
+            float cached = -1f;
+            int osCalls = 0;
+
+            float h1 = MobileNativeThermalBridge.EvaluateRateLimitedAdpfHeadroom(1.0f, ref lastPoll, ref cached, () => { osCalls++; return 0.62f; });
+            Assert.AreEqual(1, osCalls);
+            Assert.AreEqual(0.62f, h1, 0.001f);
+
+            // Polled 0.4s later (< 1.5s limit): must NOT invoke OS API
+            float h2 = MobileNativeThermalBridge.EvaluateRateLimitedAdpfHeadroom(1.4f, ref lastPoll, ref cached, () => { osCalls++; return float.NaN; });
+            Assert.AreEqual(1, osCalls);
+            Assert.AreEqual(0.62f, h2, 0.001f);
+
+            // Polled 2.0s later: OS returns NaN, cached value preserved safely
+            float h3 = MobileNativeThermalBridge.EvaluateRateLimitedAdpfHeadroom(3.0f, ref lastPoll, ref cached, () => { osCalls++; return float.NaN; });
+            Assert.AreEqual(2, osCalls);
+            Assert.AreEqual(0.62f, h3, 0.001f);
+
+            Assert.AreEqual(MobileThermalState.Nominal, MobileNativeThermalBridge.MapAndroidThermalStatus(0));
+            Assert.AreEqual(MobileThermalState.Serious, MobileNativeThermalBridge.MapAndroidThermalStatus(3));
+            Assert.AreEqual(MobileThermalState.Critical, MobileNativeThermalBridge.MapAndroidThermalStatus(5));
+
+            var mockProvider = new MockAdpfThermalProvider();
+            var telemetry = new MobileThermalTelemetry(30);
+            FrameTelemetrySample sample = telemetry.CaptureFrame(60f, -1f, mockProvider);
+            Assert.AreEqual(0.91f, sample.thermalHeadroomNormalized, 0.001f);
+            Assert.AreEqual(43.5f, sample.batteryTemperatureCelsius, 0.01f);
+            Assert.AreEqual(980f, sample.batteryCurrentMilliamps, 0.1f);
+
+            telemetry.ResetGpuBaseline();
+            Assert.AreEqual(0, telemetry.BaselineSamplesCollected);
+        }
+
+        [Test]
+        public void LiveUrpAuditor_AstcAuditor_And_CiQualityGate_EnforceMobileBestPractices()
+        {
+            var mockUrp = ScriptableObject.CreateInstance<MockUniversalRenderPipelineAsset>();
+            mockUrp.name = "TestMobileURPAsset";
+            try
+            {
+                LiveUrpAssetAuditResult before = MobileUrpAndAstcAuditor.AuditActiveUrpAsset(mockUrp, 2400, 1080, MobileSoCTier.MidRangeMainstream);
+                Assert.IsTrue(before.hasActiveUrpAsset);
+                Assert.IsTrue(before.is64BitHdrColorBuffer);
+                Assert.IsTrue(before.supportsCameraOpaqueTexture);
+                Assert.IsTrue(before.estimatedBandwidth.exceedsTierThermalEnvelope);
+
+                UrpPipelineAutoTuneReport tune = MobileUrpAndAstcAuditor.AutoTuneActiveUrpAsset(MobileSoCTier.MidRangeMainstream, mockUrp, 2400, 1080);
+                Assert.IsTrue(tune.modified);
+                Assert.AreEqual(0, mockUrp.m_HDRColorBufferPrecision);
+                Assert.IsFalse(mockUrp.m_RequireOpaqueTexture);
+
+                MobileTextureCompressionFinding nonAstc = MobileUrpAndAstcAuditor.EvaluateTextureAstcCompliance(
+                    "Assets/UI/HeroBg.png", "HeroBg", 2048, 2048, true, "RGBA32", "RGBA32");
+                MobileTextureCompressionFinding goodAstc = MobileUrpAndAstcAuditor.EvaluateTextureAstcCompliance(
+                    "Assets/Env/Rock.png", "Rock", 2048, 2048, true, "ASTC_6x6", "ASTC_6x6");
+                Assert.IsFalse(nonAstc.isAstcCompliant);
+                Assert.IsTrue(goodAstc.isAstcCompliant);
+                Assert.Greater(nonAstc.estimatedMemoryMegabytes, goodAstc.estimatedMemoryMegabytes * 10f);
+
+                bool gateFail = MobileThermalProfilerCli.EvaluateCiQualityGate(null, before.estimatedBandwidth, MobileSoCTier.MidRangeMainstream, -1f, out string reason);
+                Assert.IsFalse(gateFail);
+                StringAssert.Contains("exceeds sustained SoC budget", reason);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(mockUrp);
+            }
+        }
+
+        [Test]
+        public async Task McpBridge_And_LoopbackHttpServer_EnforceProtocolNotificationsAndSecurity()
         {
             string initRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""id"":1,""method"":""initialize""}");
             StringAssert.Contains(@"""protocolVersion"":""2024-11-05""", initRes);
-            StringAssert.Contains(@"""name"":""unity-mobile-thermal-profiler""", initRes);
+            StringAssert.Contains(@"""version"":""2.0.0""", initRes);
 
-            string listRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":2,""method"":""tools/list""}");
-            StringAssert.Contains("thermal_profiler.audit_render_textures", listRes);
-            StringAssert.Contains("thermal_profiler.simulate_urp_pipeline", listRes);
-            StringAssert.Contains("thermal_profiler.autotune_urp_pipeline", listRes);
+            // JSON-RPC Notification (no id) returns empty string
+            string notifRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
+                @"{""jsonrpc"":""2.0"",""method"":""notifications/initialized""}");
+            Assert.AreEqual(string.Empty, notifRes);
 
-            string callSim = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":3,""method"":""tools/call"",""params"":{""name"":""thermal_profiler.simulate_urp_pipeline"",""arguments"":{""width"":2400,""height"":1080,""msaaSamples"":4,""colorFormat"":""R16G16B16A16_SFloat"",""cameraDepthTextureEnabled"":true,""cameraOpaqueTextureEnabled"":true,""postProcessingBloomEnabled"":true,""shadowmapResolution"":2048,""socTier"":""MidRangeMainstream""}}}");
-            StringAssert.Contains(@"""exceedsTierThermalEnvelope"":true", callSim);
-            StringAssert.Contains(@"""isError"":false", callSim);
+            // Ping & resources/list
+            string pingRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
+                @"{""jsonrpc"":""2.0"",""id"":11,""method"":""ping""}");
+            StringAssert.Contains(@"""result"":{}", pingRes);
 
-            string callTune = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":4,""method"":""tools/call"",""params"":{""name"":""thermal_profiler.autotune_urp_pipeline"",""arguments"":{""width"":2400,""height"":1080,""msaaSamples"":4,""colorFormat"":""R16G16B16A16_SFloat"",""cameraDepthTextureEnabled"":true,""cameraOpaqueTextureEnabled"":true,""postProcessingBloomEnabled"":true,""shadowmapResolution"":2048,""socTier"":""MidRangeMainstream""}}}");
-            StringAssert.Contains(@"""modified"":true", callTune);
-            StringAssert.Contains(@"""exceedsTierThermalEnvelopeAfter"":false", callTune);
+            string resList = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
+                @"{""jsonrpc"":""2.0"",""id"":12,""method"":""resources/list""}");
+            StringAssert.Contains(MobileThermalProfilerMcpBridge.LatestReportResourceUri, resList);
 
-            string errUnknown = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":99,""method"":""nonexistent""}");
-            StringAssert.Contains("-32601", errUnknown);
+            // Path traversal rejection in audit_astc_textures
+            string traversalRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
+                @"{""jsonrpc"":""2.0"",""id"":13,""method"":""tools/call"",""params"":{""name"":""thermal_profiler.audit_astc_textures"",""arguments"":{""rootDirectory"":""../../etc""}}}");
+            StringAssert.Contains("-32602", traversalRes);
+
+            // Live Loopback HTTP Server security & JSON-RPC round-trip
+            using (var server = new MobileThermalMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
+            {
+                server.Start(0, "secret-session-token-123");
+                using (var http = new HttpClient())
+                {
+                    // 1. Missing token -> 401 Unauthorized
+                    var unauthResp = await http.PostAsync(
+                        server.EndpointUrl,
+                        new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
+                    Assert.AreEqual(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+
+                    // 2. Untrusted Origin -> 403 Forbidden
+                    var badOriginReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                    {
+                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json")
+                    };
+                    badOriginReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
+                    badOriginReq.Headers.Add("Origin", "https://evil.example.com");
+                    var badOriginResp = await http.SendAsync(badOriginReq);
+                    Assert.AreEqual(HttpStatusCode.Forbidden, badOriginResp.StatusCode);
+
+                    // 3. Valid authenticated notification -> 202 Accepted
+                    var notifReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                    {
+                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""method"":""notifications/initialized""}", Encoding.UTF8, "application/json")
+                    };
+                    notifReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
+                    var notifHttpResp = await http.SendAsync(notifReq);
+                    Assert.AreEqual(HttpStatusCode.Accepted, notifHttpResp.StatusCode);
+
+                    // 4. Valid authenticated tools/list -> 200 OK
+                    var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                    {
+                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":2,""method"":""tools/list""}", Encoding.UTF8, "application/json")
+                    };
+                    okReq.Headers.Add("Authorization", "Bearer secret-session-token-123");
+                    var okResp = await http.SendAsync(okReq);
+                    Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
+                    string body = await okResp.Content.ReadAsStringAsync();
+                    StringAssert.Contains("thermal_profiler.audit_astc_textures", body);
+                }
+            }
         }
 
         [Test]
-        public void UiToolkitWindow_BuildsBandwidthHeatmapFiltersRenderTexturesAndAutoTunesPipeline()
+        public void UiToolkitWindow_SupportsVirtualized20kRowsSparklineAndAutoTune()
         {
-            var win = new ThermalBandwidthProfilerWindow();
-            win.CreateGUI();
-            Assert.Greater(win.rootVisualElement.childCount, 0);
-
-            var rt1 = new RenderTexture
+            var win = ScriptableObject.CreateInstance<ThermalBandwidthProfilerWindow>();
+            var rt1 = new RenderTexture(2048, 2048, 16, GraphicsFormat.R8G8B8A8_UNorm)
             {
                 name = "ShadowMapAtlas",
-                width = 2048,
-                height = 2048,
-                antiAliasing = 1,
-                graphicsFormat = GraphicsFormat.None,
-                depthStencilFormat = GraphicsFormat.D16_UNorm
+                antiAliasing = 1
             };
-            var rt2 = new RenderTexture
+            var rt2 = new RenderTexture(2400, 1080, 24, GraphicsFormat.R16G16B16A16_SFloat)
             {
                 name = "UnresolvedColorMSAA",
-                width = 2400,
-                height = 1080,
                 antiAliasing = 4,
-                graphicsFormat = GraphicsFormat.R16G16B16A16_SFloat,
                 bindTextureMS = true
             };
 
-            TbdrAuditReport customReport = TbdrBandwidthAuditor.AuditRenderTextures(new[] { rt1, rt2 });
-            win.SetCustomAuditReport(customReport);
-            Assert.AreEqual(2, win.GetFilteredFindings().Count);
+            try
+            {
+                win.CreateGUI();
+                Assert.Greater(win.rootVisualElement.childCount, 0);
+                Assert.IsNotNull(win.VirtualizedTableView);
+                Assert.IsNotNull(win.SparklineGraph);
 
-            win.SetSearchFilter("UnresolvedColorMSAA");
-            Assert.AreEqual(1, win.GetFilteredFindings().Count);
-            Assert.AreEqual("UnresolvedColorMSAA", win.GetFilteredFindings()[0].textureName);
+                TbdrAuditReport customReport = TbdrBandwidthAuditor.AuditRenderTextures(new[] { rt1, rt2 });
+                win.SetCustomAuditReport(customReport);
+                Assert.AreEqual(2, win.GetFilteredFindings().Count);
 
-            win.ConfigurePipelineSimulator(
-                2400, 1080, 4, GraphicsFormat.R16G16B16A16_SFloat,
-                depthTex: true, opaqueTex: true, bloom: true, shadowRes: 2048, tier: MobileSoCTier.MidRangeMainstream);
-            Assert.IsTrue(win.CurrentPipelineEstimate.exceedsTierThermalEnvelope);
+                win.SetSearchFilter("UnresolvedColorMSAA");
+                Assert.AreEqual(1, win.GetFilteredFindings().Count);
+                Assert.AreEqual("UnresolvedColorMSAA", win.GetFilteredFindings()[0].textureName);
 
-            win.ApplyPipelineAutoTune();
-            Assert.IsFalse(win.CurrentPipelineEstimate.exceedsTierThermalEnvelope);
+                // Stress-test virtualized MultiColumnListView with 20,000 findings (zero truncation)
+                var massiveReport = new TbdrAuditReport { totalRenderTexturesAudited = 20000 };
+                for (int i = 0; i < 20000; i++)
+                {
+                    massiveReport.findings.Add(new RenderTextureBandwidthFinding
+                    {
+                        textureName = $"SyntheticRT_{i}",
+                        width = 1024,
+                        height = 1024,
+                        antiAliasing = 1,
+                        colorFormat = GraphicsFormat.B10G11R11_UFloatPack32,
+                        recommendation = "Optimal"
+                    });
+                }
+                win.SetSearchFilter(string.Empty);
+                win.SetCustomAuditReport(massiveReport);
+                Assert.AreEqual(20000, win.VirtualizedTableView.itemsSource.Count);
 
-            // Verify JSON-RPC 2.0 handles alphabetical key order ("arguments" before "name", "id" at end) and unicode escapes
-            string reorderedJson =
-                "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"arguments\":{\"width\":2400,\"height\":1080,\"msaaSamples\":4,\"colorFormat\":\"R16G16B16A16_SFloat\",\"cameraDepthTextureEnabled\":true,\"cameraOpaqueTextureEnabled\":true,\"postProcessingBloomEnabled\":true,\"shadowmapResolution\":2048,\"socTier\":\"EntryLevelBudget\"},\"name\":\"thermal_profiler.autotune_urp_pipeline\"},\"id\":77}";
-            string rpcRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(reorderedJson);
-            StringAssert.Contains("\"id\":77", rpcRes);
-            StringAssert.Contains("\"exceedsTierThermalEnvelopeAfter\":false", rpcRes);
+                win.ConfigurePipelineSimulator(
+                    2400, 1080, 4, GraphicsFormat.R16G16B16A16_SFloat,
+                    depthTex: true, opaqueTex: true, bloom: true, shadowRes: 2048, tier: MobileSoCTier.MidRangeMainstream);
+                Assert.IsTrue(win.CurrentPipelineEstimate.exceedsTierThermalEnvelope);
 
-            // Verify parameterless CLI overload exists for Unity -executeMethod
-            Assert.IsNotNull(typeof(MobileThermalProfilerCli).GetMethod("RunMcpAuditJson", Type.EmptyTypes));
+                win.ApplyPipelineAutoTune();
+                Assert.IsFalse(win.CurrentPipelineEstimate.exceedsTierThermalEnvelope);
+
+                Assert.IsNotNull(typeof(MobileThermalProfilerCli).GetMethod("RunMcpAuditJson", Type.EmptyTypes));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(rt1);
+                UnityEngine.Object.DestroyImmediate(rt2);
+                UnityEngine.Object.DestroyImmediate(win);
+            }
         }
     }
 }

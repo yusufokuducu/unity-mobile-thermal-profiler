@@ -1,8 +1,8 @@
 {
   "name": "com.yusufokuducu.mobile-thermal-profiler",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "displayName": "Mobile Thermal, Frame-Pacing & TBDR Bandwidth Profiler",
-  "description": "Zero-allocation runtime thermal throttling tracker, FrameTimingManager 1%/0.1% low jitter analyzer, TBDR GPU (Mali/Adreno/Apple) RenderTarget load/store memory bandwidth auditor, UI Toolkit thermal heatmap, and MCP / AI Agent auto-tuner for Unity Mobile.",
+  "description": "Zero-allocation Android ADPF & iOS ThermalState hardware telemetry, FrameTimingManager 1%/0.1% low jitter analyzer, TBDR GPU (Mali/Adreno/Apple) Memoryless & URP Asset bandwidth auto-tuner, ASTC texture auditor, virtualized UI Toolkit Painter2D dashboard, and dual-channel Live MCP Server for Unity.",
   "unity": "2022.3",
   "unityRelease": "0f1",
   "documentationUrl": "https://github.com/yusufokuducu/unity-mobile-thermal-profiler#readme",
@@ -12,13 +12,22 @@
     "mobile",
     "profiler",
     "thermal",
+    "adpf",
     "tbdr",
+    "astc",
     "bandwidth",
     "frame-pacing",
     "urp",
     "mcp",
     "ui-toolkit",
     "performance"
+  ],
+  "samples": [
+    {
+      "displayName": "Mobile Thermal & ADPF Adaptive Demo",
+      "description": "Demonstrates zero-GC runtime Android ADPF / iOS thermal headroom polling, TBDR URP bandwidth estimation, and adaptive frame-rate scaling.",
+      "path": "Samples~/MobileThermalDemo"
+    }
   ],
   "author": {
     "name": "Yusuf Okuducu",

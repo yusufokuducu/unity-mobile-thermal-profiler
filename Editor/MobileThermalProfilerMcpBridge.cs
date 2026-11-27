@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Text;
-using System.Text.RegularExpressions;
+using UnityEditor;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 
 namespace YusufOkuducu.MobileThermalProfiler.Editor
 {
@@ -53,15 +55,16 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
     }
 
     /// <summary>
-    /// Model Context Protocol (MCP) & AI Agent JSON-RPC 2.0 Bridge for Mobile Thermal & TBDR Bandwidth Profiler.
-    /// Allows AI coding assistants (Cursor, Claude, Antigravity, Unity MCP servers) and CI pipelines
-    /// to query TBDR memory bandwidth, LPDDR DRAM power draw, frame-pacing telemetry, and invoke automated optimizations.
+    /// Model Context Protocol (MCP) & AI Agent JSON-RPC 2.0 Bridge for Mobile Thermal & TBDR Bandwidth Profiler (v2.0).
+    /// Supports full MCP lifecycle ("initialize", "notifications/*", "ping", "resources/list", "resources/read",
+    /// "tools/list", "tools/call") plus path-traversal protection and Editor-internal RenderTexture safety.
     /// </summary>
     public static class MobileThermalProfilerMcpBridge
     {
         public const string ServerName = "unity-mobile-thermal-profiler";
-        public const string PackageVersion = "1.2.0";
+        public const string PackageVersion = "2.0.0";
         public const string McpProtocolVersion = "2024-11-05";
+        public const string LatestReportResourceUri = "mcp://unity-mobile-thermal-profiler/latest-report";
 
         public static ThermalBandwidthHeatmapSummary ComputeBandwidthHeatmap(
             TbdrAuditReport rtReport,
@@ -76,7 +79,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 pipelineBandwidthGbpsAt60Fps = pipelineEst.bandwidthGbpsAt60Fps,
                 pipelinePowerMilliwattsAt60Fps = pipelineEst.estimatedDramPowerMilliwattsAt60Fps,
                 budgetUtilizationRatio = budgetGbps > 0.01f ? (pipelineEst.bandwidthGbpsAt60Fps / budgetGbps) : 0f,
-                exceedsTierThermalEnvelope = pipelineEst. bandwidthGbpsAt60Fps > budgetGbps
+                exceedsTierThermalEnvelope = pipelineEst.bandwidthGbpsAt60Fps > budgetGbps
             };
 
             if (rtReport != null)
@@ -102,10 +105,31 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
         }
 
         /// <summary>
+        /// Safely filters out Unity Editor internal SceneView/GameView/Preview RenderTextures before auto-fixing.
+        /// </summary>
+        public static RenderTextureAutoFixReport AutoFixActiveProjectRenderTextures()
+        {
+            RenderTexture[] all = Resources.FindObjectsOfTypeAll<RenderTexture>();
+            if (all == null || all.Length == 0)
+                return new RenderTextureAutoFixReport();
+
+            var safeTargets = new List<RenderTexture>(all.Length);
+            for (int i = 0; i < all.Length; i++)
+            {
+                RenderTexture rt = all[i];
+                if (rt != null && !TbdrBandwidthAuditor.IsEditorInternalRenderTexture(rt))
+                    safeTargets.Add(rt);
+            }
+
+            return AutoFixRenderTextures(safeTargets);
+        }
+
+        /// <summary>
         /// Automatically fixes TBDR memory bandwidth hazards on RenderTextures:
         /// 1. Disables bindTextureMS on MSAA targets so tile memory resolves on-chip.
         /// 2. Downgrades 64-bit/128-bit float color formats to 32-bit B10G11R11_UFloatPack32 (R11G11B10 HDR).
-        /// 3. Disables per-frame autoGenerateMips on dynamic RenderTextures.
+        /// 3. Marks persistent Depth buffers as RenderTextureMemoryless.Depth where applicable.
+        /// 4. Disables per-frame autoGenerateMips on dynamic RenderTextures.
         /// </summary>
         public static RenderTextureAutoFixReport AutoFixRenderTextures(IReadOnlyList<RenderTexture> textures)
         {
@@ -123,8 +147,14 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 if (rt == null || rt.width <= 0 || rt.height <= 0)
                     continue;
 
+                Undo.RecordObject(rt, "Auto-Fix Mobile TBDR RenderTexture");
                 bool touched = false;
                 string rtName = string.IsNullOrEmpty(rt.name) ? $"RenderTexture[{i}]" : rt.name;
+
+                // Release active GPU surface before mutating descriptor fields to avoid Unity runtime warnings
+                bool wasCreated = rt.IsCreated();
+                if (wasCreated)
+                    rt.Release();
 
                 if (rt.bindTextureMS && rt.antiAliasing > 1)
                 {
@@ -151,8 +181,24 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                         $"{rtName}: Disabled autoGenerateMips to eliminate per-frame mipmap DRAM read/write chain.");
                 }
 
+                if (TbdrBandwidthAuditor.GetBytesPerPixel(rt.depthStencilFormat) > 0 &&
+                    rt.width >= 1280 &&
+                    (rt.memorylessMode & RenderTextureMemoryless.Depth) == 0)
+                {
+                    rt.memorylessMode |= RenderTextureMemoryless.Depth;
+                    touched = true;
+                    report.appliedFixes.Add(
+                        $"{rtName}: Enabled RenderTextureMemoryless.Depth to eliminate external DRAM depth store/load.");
+                }
+
+                if (wasCreated)
+                    rt.Create();
+
                 if (touched)
+                {
+                    EditorUtility.SetDirty(rt);
                     report.modifiedCount++;
+                }
             }
 
             TbdrAuditReport after = TbdrBandwidthAuditor.AuditRenderTextures(textures);
@@ -162,10 +208,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             return report;
         }
 
-        /// <summary>
-        /// Automatically tunes a URP mobile camera configuration so its external LPDDR DRAM traffic
-        /// fits within the target MobileSoCTier sustained thermal envelope.
-        /// </summary>
         public static UrpPipelineAutoTuneReport AutoTuneUrpPipelineForSoCTier(
             int width,
             int height,
@@ -199,7 +241,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             if (!before.exceedsTierThermalEnvelope)
                 return report;
 
-            // Step 1: Switch 64-bit+ HDR color buffer to 32-bit B10G11R11_UFloatPack32
             if (TbdrBandwidthAuditor.GetBytesPerPixel(report.tunedColorFormat) >= 8)
             {
                 report.tunedColorFormat = GraphicsFormat.B10G11R11_UFloatPack32;
@@ -207,7 +248,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                     "Switched URP HDR color format from 64-bit to 32-bit B10G11R11_UFloatPack32 (-50% color tile flush traffic).");
             }
 
-            // Step 2: Disable _CameraOpaqueTexture mid-frame tile flush
             UrpPipelineBandwidthEstimate current = Recalc(width, height, msaaSamples, report);
             if (current.exceedsTierThermalEnvelope && report.tunedOpaqueTextureEnabled)
             {
@@ -217,7 +257,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 current = Recalc(width, height, msaaSamples, report);
             }
 
-            // Step 3: Disable _CameraDepthTexture resolve & copy
             if (current.exceedsTierThermalEnvelope && report.tunedDepthTextureEnabled)
             {
                 report.tunedDepthTextureEnabled = false;
@@ -226,7 +265,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 current = Recalc(width, height, msaaSamples, report);
             }
 
-            // Step 4: Downscale shadowmap atlas if still exceeding budget
             if (current.exceedsTierThermalEnvelope && report.tunedShadowResolution > 1024)
             {
                 report.tunedShadowResolution = 1024;
@@ -235,7 +273,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 current = Recalc(width, height, msaaSamples, report);
             }
 
-            // Step 5: Disable post-processing bloom pyramid if entry-level budget still exceeded
             if (current.exceedsTierThermalEnvelope && report.tunedBloomEnabled)
             {
                 report.tunedBloomEnabled = false;
@@ -244,7 +281,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 current = Recalc(width, height, msaaSamples, report);
             }
 
-            // Step 6: Further downscale shadowmap atlas to 512x512 if still exceeding budget
             if (current.exceedsTierThermalEnvelope && report.tunedShadowResolution > 512)
             {
                 report.tunedShadowResolution = 512;
@@ -269,6 +305,26 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 r.tunedBloomEnabled,
                 r.tunedShadowResolution,
                 r.socTier);
+        }
+
+        public static string SanitizeProjectRelativeFolder(string rawFolder)
+        {
+            if (string.IsNullOrWhiteSpace(rawFolder))
+                return "Assets";
+
+            string normalized = rawFolder.Trim().Replace('\\', '/').Trim('/');
+            if (normalized.Contains("..") || Path.IsPathRooted(rawFolder.Trim()))
+                throw new ArgumentException("Path traversal or rooted paths outside the Unity project are forbidden.");
+
+            if (!normalized.Equals("Assets", StringComparison.Ordinal) &&
+                !normalized.StartsWith("Assets/", StringComparison.Ordinal) &&
+                !normalized.Equals("Packages", StringComparison.Ordinal) &&
+                !normalized.StartsWith("Packages/", StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Target directory must reside under 'Assets' or 'Packages'.");
+            }
+
+            return normalized;
         }
 
         public static string ExportMcpReportToJson(
@@ -297,10 +353,6 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Processes a JSON-RPC 2.0 request according to the Model Context Protocol (MCP) specification.
-        /// Supported methods: "initialize", "tools/list", "tools/call".
-        /// </summary>
         public static string HandleJsonRpcRequest(string jsonRpcRequest)
         {
             if (string.IsNullOrWhiteSpace(jsonRpcRequest))
@@ -310,19 +362,51 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             if (!trimmed.StartsWith("{", StringComparison.Ordinal) || !trimmed.EndsWith("}", StringComparison.Ordinal))
                 return BuildJsonRpcError("null", -32700, "Parse error: Malformed JSON object.");
 
-            string idRaw = ExtractJsonRpcIdRaw(trimmed);
+            bool hasId = TryGetDirectJsonPropertyValue(trimmed, "id", out string rawIdVal) && !string.IsNullOrEmpty(rawIdVal);
+            string idRaw = hasId ? rawIdVal : "null";
             string method = ExtractJsonStringField(trimmed, "method");
 
             if (string.IsNullOrEmpty(method))
                 return BuildJsonRpcError(idRaw, -32600, "Invalid Request: Missing 'method' field.");
 
+            // JSON-RPC 2.0 Notifications (no 'id' member) must produce no response body
+            if (!hasId || method.StartsWith("notifications/", StringComparison.Ordinal))
+            {
+                return string.Empty;
+            }
+
+            if (string.Equals(method, "ping", StringComparison.Ordinal))
+            {
+                return BuildJsonRpcResult(idRaw, "{}");
+            }
+
             if (string.Equals(method, "initialize", StringComparison.Ordinal))
             {
                 var res = new StringBuilder();
                 res.Append("{\"protocolVersion\":\"").Append(McpProtocolVersion).Append("\",");
-                res.Append("\"capabilities\":{\"tools\":{\"listChanged\":false}},");
+                res.Append("\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},");
                 res.Append("\"serverInfo\":{\"name\":\"").Append(ServerName).Append("\",\"version\":\"").Append(PackageVersion).Append("\"}}");
                 return BuildJsonRpcResult(idRaw, res.ToString());
+            }
+
+            if (string.Equals(method, "resources/list", StringComparison.Ordinal))
+            {
+                string resList = "{\"resources\":[{\"uri\":\"" + LatestReportResourceUri +
+                                 "\",\"name\":\"Latest Mobile TBDR & Thermal Audit\",\"mimeType\":\"application/json\"}]}";
+                return BuildJsonRpcResult(idRaw, resList);
+            }
+
+            if (string.Equals(method, "resources/read", StringComparison.Ordinal))
+            {
+                TbdrAuditReport rtReport = TbdrBandwidthAuditor.AuditActiveRenderTextures();
+                LiveUrpAssetAuditResult liveUrp = MobileUrpAndAstcAuditor.AuditActiveUrpAsset();
+                UrpPipelineBandwidthEstimate est = liveUrp.hasActiveUrpAsset
+                    ? liveUrp.estimatedBandwidth
+                    : TbdrBandwidthAuditor.EstimateUrpCameraPipelineBandwidth(2400, 1080, 4, GraphicsFormat.B10G11R11_UFloatPack32, false, false, true, 2048);
+                string reportJson = ExportMcpReportToJson(rtReport, est);
+                string resRead = "{\"contents\":[{\"uri\":\"" + LatestReportResourceUri +
+                                 "\",\"mimeType\":\"application/json\",\"text\":\"" + EscapeJson(reportJson) + "\"}]}";
+                return BuildJsonRpcResult(idRaw, resRead);
             }
 
             if (string.Equals(method, "tools/list", StringComparison.Ordinal))
@@ -339,49 +423,93 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
 
                 string argsObj = ExtractJsonObjectField(paramsObj, "arguments") ?? paramsObj;
 
-                if (string.Equals(toolName, "thermal_profiler.audit_render_textures", StringComparison.Ordinal))
+                try
                 {
-                    TbdrAuditReport rtReport = TbdrBandwidthAuditor.AuditActiveRenderTextures();
-                    var sb = new StringBuilder();
-                    AppendRtReportJson(sb, rtReport);
-                    return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
+                    if (string.Equals(toolName, "thermal_profiler.audit_render_textures", StringComparison.Ordinal))
+                    {
+                        TbdrAuditReport rtReport = TbdrBandwidthAuditor.AuditActiveRenderTextures();
+                        var sb = new StringBuilder();
+                        AppendRtReportJson(sb, rtReport);
+                        return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
+                    }
+
+                    if (string.Equals(toolName, "thermal_profiler.simulate_urp_pipeline", StringComparison.Ordinal))
+                    {
+                        ParseUrpParams(argsObj, out int w, out int h, out int msaa, out GraphicsFormat fmt,
+                            out bool depth, out bool opaque, out bool bloom, out int shadow, out MobileSoCTier tier);
+
+                        UrpPipelineBandwidthEstimate est = TbdrBandwidthAuditor.EstimateUrpCameraPipelineBandwidth(
+                            w, h, msaa, fmt, depth, opaque, bloom, shadow, tier);
+                        var sb = new StringBuilder();
+                        AppendPipelineEstimateJson(sb, est);
+                        return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
+                    }
+
+                    if (string.Equals(toolName, "thermal_profiler.autotune_urp_pipeline", StringComparison.Ordinal))
+                    {
+                        ParseUrpParams(argsObj, out int w, out int h, out int msaa, out GraphicsFormat fmt,
+                            out bool depth, out bool opaque, out bool bloom, out int shadow, out MobileSoCTier tier);
+
+                        UrpPipelineAutoTuneReport tune = AutoTuneUrpPipelineForSoCTier(
+                            w, h, msaa, fmt, depth, opaque, bloom, shadow, tier);
+                        string payload = SerializeAutoTuneReportJson(tune);
+                        return BuildJsonRpcToolCallResult(idRaw, payload);
+                    }
+
+                    if (string.Equals(toolName, "thermal_profiler.autofix_render_textures", StringComparison.Ordinal))
+                    {
+                        RenderTextureAutoFixReport fix = AutoFixActiveProjectRenderTextures();
+                        string payload = SerializeRtAutoFixReportJson(fix);
+                        return BuildJsonRpcToolCallResult(idRaw, payload);
+                    }
+
+                    if (string.Equals(toolName, "thermal_profiler.audit_live_urp_asset", StringComparison.Ordinal))
+                    {
+                        MobileSoCTier tier = ParseSoCTier(argsObj);
+                        LiveUrpAssetAuditResult liveAudit = MobileUrpAndAstcAuditor.AuditActiveUrpAsset(null, 2400, 1080, tier);
+                        return BuildJsonRpcToolCallResult(idRaw, SerializeLiveUrpAuditJson(liveAudit));
+                    }
+
+                    if (string.Equals(toolName, "thermal_profiler.autotune_live_urp_asset", StringComparison.Ordinal))
+                    {
+                        MobileSoCTier tier = ParseSoCTier(argsObj);
+                        UrpPipelineAutoTuneReport tune = MobileUrpAndAstcAuditor.AutoTuneActiveUrpAsset(tier);
+                        return BuildJsonRpcToolCallResult(idRaw, SerializeAutoTuneReportJson(tune));
+                    }
+
+                    if (string.Equals(toolName, "thermal_profiler.audit_astc_textures", StringComparison.Ordinal))
+                    {
+                        string folder = SanitizeProjectRelativeFolder(ExtractJsonStringField(argsObj, "rootDirectory") ?? "Assets");
+                        MobileAstcAuditReport astc = MobileUrpAndAstcAuditor.AuditProjectMobileTextures(folder);
+                        return BuildJsonRpcToolCallResult(idRaw, SerializeAstcAuditJson(astc));
+                    }
+
+                    if (string.Equals(toolName, "thermal_profiler.get_native_thermal_snapshot", StringComparison.Ordinal))
+                    {
+                        using (IMobileThermalProvider provider = MobileNativeThermalBridge.CreateDefault())
+                        {
+                            NativeThermalSnapshot snap = provider.PollThermalSnapshot(Time.unscaledTime);
+                            return BuildJsonRpcToolCallResult(idRaw, SerializeNativeSnapshotJson(snap));
+                        }
+                    }
                 }
-
-                if (string.Equals(toolName, "thermal_profiler.simulate_urp_pipeline", StringComparison.Ordinal))
+                catch (ArgumentException ex)
                 {
-                    ParseUrpParams(argsObj, out int w, out int h, out int msaa, out GraphicsFormat fmt,
-                        out bool depth, out bool opaque, out bool bloom, out int shadow, out MobileSoCTier tier);
-
-                    UrpPipelineBandwidthEstimate est = TbdrBandwidthAuditor.EstimateUrpCameraPipelineBandwidth(
-                        w, h, msaa, fmt, depth, opaque, bloom, shadow, tier);
-                    var sb = new StringBuilder();
-                    AppendPipelineEstimateJson(sb, est);
-                    return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
-                }
-
-                if (string.Equals(toolName, "thermal_profiler.autotune_urp_pipeline", StringComparison.Ordinal))
-                {
-                    ParseUrpParams(argsObj, out int w, out int h, out int msaa, out GraphicsFormat fmt,
-                        out bool depth, out bool opaque, out bool bloom, out int shadow, out MobileSoCTier tier);
-
-                    UrpPipelineAutoTuneReport tune = AutoTuneUrpPipelineForSoCTier(
-                        w, h, msaa, fmt, depth, opaque, bloom, shadow, tier);
-                    string payload = SerializeAutoTuneReportJson(tune);
-                    return BuildJsonRpcToolCallResult(idRaw, payload);
-                }
-
-                if (string.Equals(toolName, "thermal_profiler.autofix_render_textures", StringComparison.Ordinal))
-                {
-                    RenderTexture[] active = Resources.FindObjectsOfTypeAll<RenderTexture>();
-                    RenderTextureAutoFixReport fix = AutoFixRenderTextures(active);
-                    string payload = SerializeRtAutoFixReportJson(fix);
-                    return BuildJsonRpcToolCallResult(idRaw, payload);
+                    return BuildJsonRpcError(idRaw, -32602, $"Invalid params: {ex.Message}");
                 }
 
                 return BuildJsonRpcError(idRaw, -32602, $"Unknown tool '{EscapeJson(toolName)}'.");
             }
 
             return BuildJsonRpcError(idRaw, -32601, $"Method not found: '{EscapeJson(method)}'.");
+        }
+
+        private static MobileSoCTier ParseSoCTier(string json)
+        {
+            string tierStr = ExtractJsonStringField(json, "socTier");
+            if (!string.IsNullOrEmpty(tierStr) && Enum.TryParse(tierStr, true, out MobileSoCTier parsedTier))
+                return parsedTier;
+            return MobileSoCTier.MidRangeMainstream;
         }
 
         private static void ParseUrpParams(
@@ -410,11 +538,79 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             else
                 format = GraphicsFormat.B10G11R11_UFloatPack32;
 
-            string tierStr = ExtractJsonStringField(json, "socTier");
-            if (!string.IsNullOrEmpty(tierStr) && Enum.TryParse(tierStr, true, out MobileSoCTier parsedTier))
-                tier = parsedTier;
-            else
-                tier = MobileSoCTier.MidRangeMainstream;
+            tier = ParseSoCTier(json);
+        }
+
+        public static string SerializeLiveUrpAuditJson(LiveUrpAssetAuditResult a)
+        {
+            var sb = new StringBuilder(512);
+            sb.Append('{');
+            AppendJsonProp(sb, "hasActiveUrpAsset", a.hasActiveUrpAsset, true);
+            AppendJsonProp(sb, "pipelineAssetName", a.pipelineAssetName, true);
+            AppendJsonProp(sb, "pipelineAssetPath", a.pipelineAssetPath, true);
+            AppendJsonProp(sb, "supportsHdr", a.supportsHdr, true);
+            AppendJsonProp(sb, "is64BitHdrColorBuffer", a.is64BitHdrColorBuffer, true);
+            AppendJsonProp(sb, "msaaSampleCount", a.msaaSampleCount, true);
+            AppendJsonProp(sb, "supportsCameraDepthTexture", a.supportsCameraDepthTexture, true);
+            AppendJsonProp(sb, "supportsCameraOpaqueTexture", a.supportsCameraOpaqueTexture, true);
+            AppendJsonProp(sb, "mainLightShadowmapResolution", a.mainLightShadowmapResolution, true);
+            AppendJsonProp(sb, "frameTimingStatsEnabled", a.frameTimingStatsEnabled, true);
+            sb.Append("\"findings\":[");
+            if (a.findings != null)
+            {
+                for (int i = 0; i < a.findings.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append('"').Append(EscapeJson(a.findings[i])).Append('"');
+                }
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        public static string SerializeAstcAuditJson(MobileAstcAuditReport r)
+        {
+            var sb = new StringBuilder(1024);
+            sb.Append('{');
+            AppendJsonProp(sb, "totalTexturesAudited", r.totalTexturesAudited, true);
+            AppendJsonProp(sb, "nonAstcCount", r.nonAstcCount, true);
+            AppendJsonProp(sb, "avoidableMemoryMegabytes", r.avoidableMemoryMegabytes, true);
+            sb.Append("\"findings\":[");
+            if (r.findings != null)
+            {
+                for (int i = 0; i < r.findings.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    MobileTextureCompressionFinding f = r.findings[i];
+                    sb.Append('{');
+                    AppendJsonProp(sb, "assetPath", f.assetPath, true);
+                    AppendJsonProp(sb, "textureName", f.textureName, true);
+                    AppendJsonProp(sb, "width", f.width, true);
+                    AppendJsonProp(sb, "height", f.height, true);
+                    AppendJsonProp(sb, "androidFormat", f.androidFormat, true);
+                    AppendJsonProp(sb, "iosFormat", f.iosFormat, true);
+                    AppendJsonProp(sb, "isAstcCompliant", f.isAstcCompliant, true);
+                    AppendJsonProp(sb, "estimatedMemoryMegabytes", f.estimatedMemoryMegabytes, true);
+                    AppendJsonProp(sb, "recommendation", f.recommendation, false);
+                    sb.Append('}');
+                }
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        public static string SerializeNativeSnapshotJson(NativeThermalSnapshot s)
+        {
+            var sb = new StringBuilder(256);
+            sb.Append('{');
+            AppendJsonProp(sb, "isSupported", s.isSupported, true);
+            AppendJsonProp(sb, "osThermalState", s.osThermalState.ToString(), true);
+            AppendJsonProp(sb, "thermalHeadroomNormalized", s.thermalHeadroomNormalized, true);
+            AppendJsonProp(sb, "batteryTemperatureCelsius", s.batteryTemperatureCelsius, true);
+            AppendJsonProp(sb, "batteryCurrentMilliamps", s.batteryCurrentMilliamps, true);
+            AppendJsonProp(sb, "providerSource", s.providerSource, false);
+            sb.Append('}');
+            return sb.ToString();
         }
 
         public static string SerializeAutoTuneReportJson(UrpPipelineAutoTuneReport r)
@@ -471,10 +667,14 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
         private static string BuildToolsListJson()
         {
             return "{\"tools\":[" +
-                "{\"name\":\"thermal_profiler.audit_render_textures\",\"description\":\"Audits allocated RenderTextures for TBDR (Mali/Adreno/Apple GPU) tile flush memory bandwidth (GB/s) and LPDDR DRAM power draw (mW).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"thermal_profiler.audit_render_textures\",\"description\":\"Audits non-Editor RenderTextures for TBDR (Mali/Adreno/Apple GPU) tile flush memory bandwidth (GB/s), Memoryless flags, and LPDDR DRAM power draw (mW).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
                 "{\"name\":\"thermal_profiler.simulate_urp_pipeline\",\"description\":\"Simulates URP mobile camera pipeline bandwidth and DRAM power draw against target SoC thermal envelopes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"msaaSamples\":{\"type\":\"integer\"},\"colorFormat\":{\"type\":\"string\"},\"cameraDepthTextureEnabled\":{\"type\":\"boolean\"},\"cameraOpaqueTextureEnabled\":{\"type\":\"boolean\"},\"postProcessingBloomEnabled\":{\"type\":\"boolean\"},\"shadowmapResolution\":{\"type\":\"integer\"},\"socTier\":{\"type\":\"string\"}}}}," +
-                "{\"name\":\"thermal_profiler.autotune_urp_pipeline\",\"description\":\"Automatically tunes URP camera settings (R11G11B10 HDR format, depth/opaque copy disabling, shadow atlas scaling) to fit inside the target MobileSoCTier sustained DRAM thermal envelope.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"msaaSamples\":{\"type\":\"integer\"},\"colorFormat\":{\"type\":\"string\"},\"cameraDepthTextureEnabled\":{\"type\":\"boolean\"},\"cameraOpaqueTextureEnabled\":{\"type\":\"boolean\"},\"postProcessingBloomEnabled\":{\"type\":\"boolean\"},\"shadowmapResolution\":{\"type\":\"integer\"},\"socTier\":{\"type\":\"string\"}}}}," +
-                "{\"name\":\"thermal_profiler.autofix_render_textures\",\"description\":\"Automatically optimizes active RenderTextures by disabling bindTextureMS, switching 64-bit HDR buffers to B10G11R11_UFloatPack32, and disabling per-frame autoGenerateMips.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" +
+                "{\"name\":\"thermal_profiler.autotune_urp_pipeline\",\"description\":\"Computes tuned URP mobile camera settings to fit inside the target MobileSoCTier sustained DRAM thermal envelope.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"msaaSamples\":{\"type\":\"integer\"},\"colorFormat\":{\"type\":\"string\"},\"cameraDepthTextureEnabled\":{\"type\":\"boolean\"},\"cameraOpaqueTextureEnabled\":{\"type\":\"boolean\"},\"postProcessingBloomEnabled\":{\"type\":\"boolean\"},\"shadowmapResolution\":{\"type\":\"integer\"},\"socTier\":{\"type\":\"string\"}}}}," +
+                "{\"name\":\"thermal_profiler.autofix_render_textures\",\"description\":\"Automatically optimizes project RenderTextures by disabling bindTextureMS, converting 64-bit HDR buffers to B10G11R11_UFloatPack32, enabling Memoryless depth, and disabling autoGenerateMips.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," +
+                "{\"name\":\"thermal_profiler.audit_live_urp_asset\",\"description\":\"Inspects the active UniversalRenderPipelineAsset and PlayerSettings.enableFrameTimingStats for mobile TBDR hazards.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"socTier\":{\"type\":\"string\"}}}}," +
+                "{\"name\":\"thermal_profiler.autotune_live_urp_asset\",\"description\":\"Undo-safely optimizes the active UniversalRenderPipelineAsset and enables FrameTimingStats for target MobileSoCTier.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"socTier\":{\"type\":\"string\"}}}}," +
+                "{\"name\":\"thermal_profiler.audit_astc_textures\",\"description\":\"Audits mobile Android & iOS TextureImporter platform settings for ASTC block compression compliance.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rootDirectory\":{\"type\":\"string\"}}}}," +
+                "{\"name\":\"thermal_profiler.get_native_thermal_snapshot\",\"description\":\"Queries live Android ADPF / iOS NSProcessInfo / AdaptivePerformance thermal headroom and battery metrics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" +
                 "]}";
         }
 
@@ -531,6 +731,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
         {
             sb.Append('{');
             AppendJsonProp(sb, "totalRenderTexturesAudited", r.totalRenderTexturesAudited, true);
+            AppendJsonProp(sb, "skippedEditorInternalCount", r.skippedEditorInternalCount, true);
             AppendJsonProp(sb, "estimatedTotalBandwidthGbpsAt60Fps", r.estimatedTotalBandwidthGbpsAt60Fps, true);
             AppendJsonProp(sb, "estimatedTotalBandwidthGbpsAt120Fps", r.estimatedTotalBandwidthGbpsAt120Fps, true);
             AppendJsonProp(sb, "estimatedDramPowerMilliwattsAt60Fps", r.estimatedDramPowerMilliwattsAt60Fps, true);
@@ -548,10 +749,12 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                     AppendJsonProp(sb, "antiAliasing", f.antiAliasing, true);
                     AppendJsonProp(sb, "colorFormat", f.colorFormat.ToString(), true);
                     AppendJsonProp(sb, "depthStencilFormat", f.depthStencilFormat.ToString(), true);
+                    AppendJsonProp(sb, "memorylessMode", f.memorylessMode.ToString(), true);
                     AppendJsonProp(sb, "estimatedTileStoreMegabytesPerFrame", f.estimatedTileStoreMegabytesPerFrame, true);
                     AppendJsonProp(sb, "estimatedDramPowerMilliwattsAt60Fps", f.estimatedDramPowerMilliwattsAt60Fps, true);
                     AppendJsonProp(sb, "hasUnresolvedMultisamplePenalty", f.hasUnresolvedMultisamplePenalty, true);
                     AppendJsonProp(sb, "hasDepthStorePenalty", f.hasDepthStorePenalty, true);
+                    AppendJsonProp(sb, "isDepthMemoryless", f.isDepthMemoryless, true);
                     AppendJsonProp(sb, "recommendation", f.recommendation, false);
                     sb.Append('}');
                 }
@@ -572,6 +775,8 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             AppendJsonProp(sb, "frameTimeJitterStdDevMs", s.frameTimeJitterStdDevMs, true);
             AppendJsonProp(sb, "thermalDriftSlopeMsPerSec", s.thermalDriftSlopeMsPerSec, true);
             AppendJsonProp(sb, "thermalState", s.thermalState.ToString(), true);
+            AppendJsonProp(sb, "peakBatteryTemperatureCelsius", s.peakBatteryTemperatureCelsius, true);
+            AppendJsonProp(sb, "avgBatteryCurrentMilliamps", s.avgBatteryCurrentMilliamps, true);
             AppendJsonProp(sb, "dominantBottleneck", s.dominantBottleneck.ToString(), true);
             AppendJsonProp(sb, "vsyncMissFrames", s.vsyncMissFrames, true);
             AppendJsonProp(sb, "longestVSyncDropStreak", s.longestVSyncDropStreak, true);
@@ -655,9 +860,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
         internal static string ExtractJsonRpcIdRaw(string json)
         {
             if (TryGetDirectJsonPropertyValue(json, "id", out string rawVal) && !string.IsNullOrEmpty(rawVal))
-            {
                 return rawVal;
-            }
             return "null";
         }
 

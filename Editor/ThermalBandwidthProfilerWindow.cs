@@ -9,15 +9,108 @@ using UnityEngine.UIElements;
 
 namespace YusufOkuducu.MobileThermalProfiler.Editor
 {
+    /// <summary>
+    /// Zero-GC Painter2D sparkline chart rendering frame-time (ms) and thermal headroom curves
+    /// against the target frame budget threshold.
+    /// </summary>
+    public sealed class ThermalSparklineGraphElement : VisualElement
+    {
+        private readonly List<float> _frameTimesMs = new List<float>(128);
+        private readonly List<float> _thermalLoads = new List<float>(128);
+        private float _budgetMs = 16.67f;
+
+        public IReadOnlyList<float> FrameTimesMs => _frameTimesMs;
+
+        public ThermalSparklineGraphElement()
+        {
+            name = "thermal-sparkline-graph";
+            AddToClassList("sparkline-chart");
+            generateVisualContent += OnGenerateVisualContent;
+        }
+
+        public void SetSeries(IReadOnlyList<float> frameTimesMs, IReadOnlyList<float> thermalLoads, float budgetMs = 16.67f)
+        {
+            _frameTimesMs.Clear();
+            _thermalLoads.Clear();
+            _budgetMs = Mathf.Max(4f, budgetMs);
+
+            if (frameTimesMs != null)
+            {
+                for (int i = 0; i < frameTimesMs.Count; i++)
+                    _frameTimesMs.Add(Mathf.Max(0f, frameTimesMs[i]));
+            }
+
+            if (thermalLoads != null)
+            {
+                for (int i = 0; i < thermalLoads.Count; i++)
+                    _thermalLoads.Add(Mathf.Clamp01(thermalLoads[i]));
+            }
+
+            MarkDirtyRepaint();
+        }
+
+        private void OnGenerateVisualContent(MeshGenerationContext ctx)
+        {
+            float w = contentRect.width;
+            float h = contentRect.height;
+            if (w < 2f || h < 2f)
+                return;
+
+            Painter2D p = ctx.painter2D;
+            float maxScaleMs = Mathf.Max(_budgetMs * 2.2f, 36f);
+
+            // Budget reference line
+            float budgetY = h - Mathf.Clamp01(_budgetMs / maxScaleMs) * (h - 6f) - 3f;
+            p.lineWidth = 1f;
+            p.strokeColor = new Color(0.92f, 0.62f, 0.16f, 0.55f);
+            p.BeginPath();
+            p.MoveTo(new Vector2(0f, budgetY));
+            p.LineTo(new Vector2(w, budgetY));
+            p.Stroke();
+
+            if (_frameTimesMs.Count >= 2)
+            {
+                p.lineWidth = 1.6f;
+                p.strokeColor = new Color(0.28f, 0.72f, 0.96f, 0.95f);
+                p.BeginPath();
+                int n = _frameTimesMs.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    float x = (w * i) / (n - 1);
+                    float y = h - Mathf.Clamp01(_frameTimesMs[i] / maxScaleMs) * (h - 6f) - 3f;
+                    if (i == 0) p.MoveTo(new Vector2(x, y));
+                    else p.LineTo(new Vector2(x, y));
+                }
+                p.Stroke();
+            }
+
+            if (_thermalLoads.Count >= 2)
+            {
+                p.lineWidth = 1.4f;
+                p.strokeColor = new Color(0.94f, 0.34f, 0.34f, 0.9f);
+                p.BeginPath();
+                int n = _thermalLoads.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    float x = (w * i) / (n - 1);
+                    float y = h - _thermalLoads[i] * (h - 6f) - 3f;
+                    if (i == 0) p.MoveTo(new Vector2(x, y));
+                    else p.LineTo(new Vector2(x, y));
+                }
+                p.Stroke();
+            }
+        }
+    }
+
     public sealed class ThermalBandwidthProfilerWindow : EditorWindow
     {
         private TbdrAuditReport _lastAuditReport;
         private UrpPipelineBandwidthEstimate _pipelineEstimate;
+        private readonly List<RenderTextureBandwidthFinding> _filteredCache = new List<RenderTextureBandwidthFinding>();
         private Vector2 _scrollPos;
         private float _simulatedTargetFps = 60f;
         private string _searchFilter = string.Empty;
 
-        // URP Pipeline Simulator Settings
         private int _simWidth = 2400;
         private int _simHeight = 1080;
         private int _simMsaa = 4;
@@ -28,27 +121,30 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
         private int _simShadowRes = 2048;
         private MobileSoCTier _simSocTier = MobileSoCTier.MidRangeMainstream;
 
-        // UI Toolkit containers
         private VisualElement _heatmapContainer;
         private VisualElement _pipelineContainer;
-        private ScrollView _rtFindingsScroll;
+        private ThermalSparklineGraphElement _sparklineGraph;
+        private MultiColumnListView _rtTableView;
+        private Label _mcpStatusLabel;
 
         public TbdrAuditReport LastAuditReport => _lastAuditReport;
         public UrpPipelineBandwidthEstimate CurrentPipelineEstimate => _pipelineEstimate;
         public string SearchFilter => _searchFilter;
+        public MultiColumnListView VirtualizedTableView => _rtTableView;
+        public ThermalSparklineGraphElement SparklineGraph => _sparklineGraph;
 
         [MenuItem("Window/Analysis/Mobile Thermal & TBDR Bandwidth Profiler")]
         public static void ShowWindow()
         {
             var win = GetWindow<ThermalBandwidthProfilerWindow>("Mobile TBDR & Thermal");
-            win.minSize = new Vector2(700f, 540f);
+            win.minSize = new Vector2(760f, 560f);
             win.Show();
         }
 
         private void OnEnable()
         {
             RunTbdrAudit();
-            RecalculatePipelineSimulation();
+            SyncFromActiveUrpOrRecalculate();
         }
 
         public void CreateGUI()
@@ -56,93 +152,101 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             if (_lastAuditReport == null)
                 RunTbdrAudit();
             if (_pipelineEstimate.passBreakdown == null)
-                RecalculatePipelineSimulation();
+                SyncFromActiveUrpOrRecalculate();
 
             VisualElement root = rootVisualElement;
             if (root == null)
                 return;
 
             root.Clear();
-            root.style.paddingTop = 8f;
-            root.style.paddingBottom = 8f;
-            root.style.paddingLeft = 10f;
-            root.style.paddingRight = 10f;
+            ApplyThemeStyleSheet(root);
+            root.AddToClassList("profiler-root");
+            root.AddToClassList(EditorGUIUtility.isProSkin ? "theme-dark" : "theme-light");
 
-            var titleLabel = new Label("Mobile Thermal, Frame-Pacing & TBDR Bandwidth Auditor")
+            var titleLabel = new Label("Mobile Thermal, ADPF Frame-Pacing & TBDR Bandwidth Auditor (v2.0)")
             {
                 name = "header-title"
             };
-            titleLabel.style.fontSize = 15f;
-            titleLabel.style.marginBottom = 4f;
+            titleLabel.AddToClassList("header-title");
             root.Add(titleLabel);
 
             var infoBox = new HelpBox(
-                "Audits active RenderTextures & URP camera pipelines for Tile-Based Deferred Rendering (Mali / Adreno / Apple GPU) DRAM bandwidth hazards, estimates mW memory power draw, and inspects live MobileThermalHudOverlay telemetry.",
+                "Audits project RenderTextures (with Memoryless & Editor-buffer filtering), live UniversalRenderPipelineAsset settings, Android ADPF / iOS ThermalState telemetry, and ASTC mobile texture compression.",
                 HelpBoxMessageType.Info);
-            infoBox.style.marginBottom = 8f;
             root.Add(infoBox);
 
-            // Action Toolbar
+            // Primary Action Toolbar
             var toolbarRow = new VisualElement { name = "action-toolbar" };
-            toolbarRow.style.flexDirection = FlexDirection.Row;
-            toolbarRow.style.marginBottom = 8f;
+            toolbarRow.AddToClassList("toolbar-row");
 
             var auditBtn = new Button(() =>
             {
                 RunTbdrAudit();
+                SyncFromActiveUrpOrRecalculate();
                 RefreshUiToolkitView();
             })
             {
                 name = "btn-audit-rt",
-                text = "Audit Active RenderTextures"
+                text = "Audit RTs & Live URP"
             };
-            auditBtn.style.height = 28f;
-            auditBtn.style.flexGrow = 1f;
-            auditBtn.style.marginRight = 4f;
+            auditBtn.AddToClassList("toolbar-btn");
 
             var autoTuneBtn = new Button(() =>
             {
+                MobileThermalProfilerMcpBridge.AutoFixActiveProjectRenderTextures();
+                RunTbdrAudit();
+                MobileUrpAndAstcAuditor.AutoTuneActiveUrpAsset(_simSocTier, null, _simWidth, _simHeight);
                 ApplyPipelineAutoTune();
                 RefreshUiToolkitView();
             })
             {
                 name = "btn-autotune-urp",
-                text = "Auto-Tune URP for SoC Budget"
+                text = "Auto-Tune URP & RTs"
             };
-            autoTuneBtn.style.height = 28f;
-            autoTuneBtn.style.flexGrow = 1f;
-            autoTuneBtn.style.marginRight = 4f;
+            autoTuneBtn.AddToClassList("toolbar-btn");
+
+            var mcpBtn = new Button(() =>
+            {
+                MobileThermalMcpLiveServer.ToggleSharedServerMenu();
+                UpdateMcpStatusBadge();
+            })
+            {
+                name = "btn-toggle-mcp",
+                text = "Toggle Live MCP Server"
+            };
+            mcpBtn.AddToClassList("toolbar-btn");
 
             var hudBtn = new Button(AddHudToScene)
             {
                 name = "btn-add-hud",
-                text = "Add Runtime HUD to Scene"
+                text = "Add Runtime HUD"
             };
-            hudBtn.style.height = 28f;
-            hudBtn.style.flexGrow = 1f;
-            hudBtn.style.marginRight = 4f;
+            hudBtn.AddToClassList("toolbar-btn");
 
             var exportBtn = new Button(ExportLiveReports)
             {
                 name = "btn-export",
-                text = "Export CSV / MD / MCP JSON"
+                text = "Export CSV / MD / JSON"
             };
-            exportBtn.style.height = 28f;
-            exportBtn.style.flexGrow = 1f;
+            exportBtn.AddToClassList("toolbar-btn-last");
 
             toolbarRow.Add(auditBtn);
             toolbarRow.Add(autoTuneBtn);
+            toolbarRow.Add(mcpBtn);
             toolbarRow.Add(hudBtn);
             toolbarRow.Add(exportBtn);
             root.Add(toolbarRow);
 
-            // Search Filter
-            var searchField = new TextField("Filter RenderTextures / Recommendations")
+            _mcpStatusLabel = new Label { name = "mcp-status-label" };
+            _mcpStatusLabel.AddToClassList("meta-label");
+            root.Add(_mcpStatusLabel);
+            UpdateMcpStatusBadge();
+
+            var searchField = new TextField("Filter RenderTextures / Formats / Recommendations")
             {
                 name = "search-field",
                 value = _searchFilter
             };
-            searchField.style.marginBottom = 8f;
             searchField.RegisterValueChangedCallback(evt =>
             {
                 _searchFilter = evt.newValue ?? string.Empty;
@@ -150,19 +254,98 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             });
             root.Add(searchField);
 
+            _sparklineGraph = new ThermalSparklineGraphElement();
+            root.Add(_sparklineGraph);
+
             _heatmapContainer = new VisualElement { name = "heatmap-container" };
-            _heatmapContainer.style.marginBottom = 8f;
             root.Add(_heatmapContainer);
 
             _pipelineContainer = new VisualElement { name = "pipeline-container" };
-            _pipelineContainer.style.marginBottom = 8f;
             root.Add(_pipelineContainer);
 
-            _rtFindingsScroll = new ScrollView { name = "rt-findings-scroll" };
-            _rtFindingsScroll.style.flexGrow = 1f;
-            root.Add(_rtFindingsScroll);
+            _rtTableView = BuildVirtualizedFindingsTable();
+            root.Add(_rtTableView);
 
             RefreshUiToolkitView();
+        }
+
+        private MultiColumnListView BuildVirtualizedFindingsTable()
+        {
+            var table = new MultiColumnListView
+            {
+                name = "rt-findings-table",
+                fixedItemHeight = 26f,
+                virtualizationMethod = CollectionVirtualizationMethod.FixedHeight,
+                selectionType = SelectionType.Single,
+                showAlternatingRowBackgrounds = AlternatingRowBackground.ContentOnly
+            };
+            table.AddToClassList("virtualized-table");
+
+            AddTableColumn(table, "name", "RenderTexture", 180f, true,
+                i => _filteredCache[i].textureName);
+            AddTableColumn(table, "res", "Resolution", 95f, false,
+                i => $"{_filteredCache[i].width}x{_filteredCache[i].height}");
+            AddTableColumn(table, "msaa", "MSAA", 56f, false,
+                i => $"{_filteredCache[i].antiAliasing}x");
+            AddTableColumn(table, "format", "Format / Memoryless", 170f, false,
+                i => $"{_filteredCache[i].colorFormat} [{_filteredCache[i].memorylessMode}]");
+            AddTableColumn(table, "traffic", "MB/f | mW @60", 130f, false,
+                i => $"{_filteredCache[i].estimatedTileStoreMegabytesPerFrame:F2} MB ({_filteredCache[i].estimatedDramPowerMilliwattsAt60Fps:F0} mW)");
+            AddTableColumn(table, "rec", "TBDR Recommendation", 260f, true,
+                i => _filteredCache[i].recommendation);
+
+            table.itemsSource = _filteredCache;
+            return table;
+        }
+
+        private static void AddTableColumn(
+            MultiColumnListView table,
+            string colName,
+            string title,
+            float width,
+            bool stretchable,
+            Func<int, string> textSelector)
+        {
+            var col = new Column
+            {
+                name = colName,
+                title = title,
+                width = width,
+                minWidth = 50f,
+                stretchable = stretchable,
+                makeCell = () =>
+                {
+                    var lbl = new Label();
+                    lbl.AddToClassList("cell-label");
+                    return lbl;
+                },
+                bindCell = (el, index) =>
+                {
+                    if (el is Label lbl && index >= 0 && table.itemsSource != null && index < table.itemsSource.Count)
+                        lbl.text = textSelector(index) ?? string.Empty;
+                }
+            };
+            table.columns.Add(col);
+        }
+
+        private void UpdateMcpStatusBadge()
+        {
+            if (_mcpStatusLabel == null) return;
+            MobileThermalMcpLiveServer srv = MobileThermalMcpLiveServer.Shared;
+            _mcpStatusLabel.text = srv.IsRunning
+                ? $"Live Loopback MCP Server: ONLINE at {srv.EndpointUrl} (Origin/Bearer Protected)"
+                : "Live Loopback MCP Server: Stopped (Click 'Toggle Live MCP Server' or use Unity 6 `unity mcp` CLI)";
+        }
+
+        private static void ApplyThemeStyleSheet(VisualElement root)
+        {
+            string[] guids = AssetDatabase.FindAssets("ThermalProfilerTheme t:StyleSheet");
+            if (guids != null && guids.Length > 0)
+            {
+                var sheet = AssetDatabase.LoadAssetAtPath<StyleSheet>(AssetDatabase.GUIDToAssetPath(guids[0]));
+                if (sheet != null)
+                    root.styleSheets.Add(sheet);
+            }
         }
 
         public void SetCustomAuditReport(TbdrAuditReport report, UrpPipelineBandwidthEstimate? customPipeline = null)
@@ -244,12 +427,11 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
 
         public void RefreshUiToolkitView()
         {
-            if (_heatmapContainer == null || _pipelineContainer == null || _rtFindingsScroll == null)
+            if (_heatmapContainer == null || _pipelineContainer == null)
                 return;
 
             _heatmapContainer.Clear();
             _pipelineContainer.Clear();
-            _rtFindingsScroll.Clear();
 
             ThermalBandwidthHeatmapSummary heatmap = MobileThermalProfilerMcpBridge.ComputeBandwidthHeatmap(
                 _lastAuditReport, _pipelineEstimate, _simSocTier);
@@ -257,30 +439,60 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             _heatmapContainer.Add(BuildBandwidthHeatmapCard(heatmap));
             _pipelineContainer.Add(BuildPipelineSimulationCard(_pipelineEstimate, _simSocTier));
 
-            List<RenderTextureBandwidthFinding> filtered = GetFilteredFindings();
-            for (int i = 0; i < filtered.Count; i++)
+            _filteredCache.Clear();
+            _filteredCache.AddRange(GetFilteredFindings());
+            if (_rtTableView != null)
             {
-                _rtFindingsScroll.Add(BuildRenderTextureFindingCard(filtered[i]));
+                _rtTableView.itemsSource = _filteredCache;
+                _rtTableView.Rebuild();
+            }
+
+            RefreshSparklineFromSceneHudOrSynthetic();
+        }
+
+        private void RefreshSparklineFromSceneHudOrSynthetic()
+        {
+            if (_sparklineGraph == null) return;
+
+            var activeHud = FindAnyObjectByType<MobileThermalHudOverlay>();
+            if (activeHud != null && activeHud.Telemetry != null && activeHud.Telemetry.Count > 1)
+            {
+                int n = Math.Min(120, activeHud.Telemetry.Count);
+                int start = activeHud.Telemetry.Count - n;
+                var frames = new List<float>(n);
+                var thermals = new List<float>(n);
+                for (int i = 0; i < n; i++)
+                {
+                    FrameTelemetrySample s = activeHud.Telemetry.GetSampleChronological(start + i);
+                    frames.Add(s.unscaledDeltaTimeMs);
+                    thermals.Add(s.thermalHeadroomNormalized);
+                }
+                _sparklineGraph.SetSeries(frames, thermals, 1000f / Mathf.Max(30f, _simulatedTargetFps));
+            }
+            else
+            {
+                // Show projected bandwidth utilization baseline on sparkline when outside PlayMode
+                float budgetGbps = TbdrBandwidthAuditor.GetSustainedBandwidthBudgetGbps(_simSocTier);
+                float ratio = budgetGbps > 0.01f ? Mathf.Clamp01(_pipelineEstimate.bandwidthGbpsAt60Fps / (budgetGbps * 1.25f)) : 0.3f;
+                float estFrameMs = 10f + ratio * 12f;
+                _sparklineGraph.SetSeries(
+                    new[] { estFrameMs, estFrameMs * 1.02f, estFrameMs * 0.99f, estFrameMs * 1.03f, estFrameMs },
+                    new[] { ratio, ratio, ratio, ratio, ratio },
+                    16.67f);
             }
         }
 
         public static VisualElement BuildBandwidthHeatmapCard(ThermalBandwidthHeatmapSummary h)
         {
             var card = new VisualElement { name = "bandwidth-heatmap-card" };
-            card.style.paddingTop = 8f;
-            card.style.paddingBottom = 8f;
-            card.style.paddingLeft = 10f;
-            card.style.paddingRight = 10f;
-            card.style.borderLeftWidth = 4f;
-            card.style.borderLeftColor = GetThermalBudgetColor(h.budgetUtilizationRatio);
-            card.style.backgroundColor = new Color(0.16f, 0.16f, 0.18f, 1f);
+            card.AddToClassList("summary-card");
+            card.AddToClassList(h.budgetUtilizationRatio > 1.0f ? "border-crit" : (h.budgetUtilizationRatio > 0.8f ? "border-warn" : "border-good"));
 
             var title = new Label(
                 $"LPDDR Bandwidth & Thermal Envelope Heatmap [{h.socTier}] — Budget: {h.tierSustainedBudgetGbps:F1} GB/s")
             {
                 name = "heatmap-title"
             };
-            title.style.marginBottom = 4f;
             card.Add(title);
 
             var utilBar = new ProgressBar
@@ -291,13 +503,12 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 value = Mathf.Clamp01(h.budgetUtilizationRatio / 1.5f) * 100f,
                 title = $"Pipeline Traffic: {h.pipelineBandwidthGbpsAt60Fps:F2} GB/s ({(h.budgetUtilizationRatio * 100f):F0}% of {h.tierSustainedBudgetGbps:F1} GB/s budget | ~{h.pipelinePowerMilliwattsAt60Fps:F0} mW DRAM Power)"
             };
-            utilBar.style.marginBottom = 4f;
             card.Add(utilBar);
 
             var summaryRow = new Label(
                 $"Allocated RTs: {h.totalRenderTexturesAudited} ({h.renderTextureBandwidthGbpsAt60Fps:F2} GB/s) | " +
                 $"Unresolved MSAA Hazards: {h.unresolvedMsaaCount} | Persistent Depth Stores: {h.persistentDepthStoreCount} | 64-Bit HDR Buffers: {h.heavy64BitHdrCount}");
-            summaryRow.style.fontSize = 11f;
+            summaryRow.AddToClassList("meta-label");
             card.Add(summaryRow);
 
             return card;
@@ -306,16 +517,12 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
         private static VisualElement BuildPipelineSimulationCard(UrpPipelineBandwidthEstimate est, MobileSoCTier tier)
         {
             var card = new VisualElement { name = "urp-pipeline-card" };
-            card.style.paddingTop = 6f;
-            card.style.paddingBottom = 6f;
-            card.style.paddingLeft = 10f;
-            card.style.paddingRight = 10f;
-            card.style.backgroundColor = new Color(0.19f, 0.19f, 0.21f, 1f);
+            card.AddToClassList("summary-card");
+            card.AddToClassList(est.exceedsTierThermalEnvelope ? "border-warn" : "border-good");
 
             var header = new Label(
                 $"URP Camera Pipeline Breakdown ({est.width}x{est.height}, MSAA {est.msaaSamples}x): " +
                 $"{est.totalMegabytesPerFrame:F2} MB/frame | {est.bandwidthGbpsAt60Fps:F2} GB/s @ 60 FPS | {est.bandwidthGbpsAt120Fps:F2} GB/s @ 120 FPS");
-            header.style.marginBottom = 4f;
             card.Add(header);
 
             if (est.passBreakdown != null)
@@ -323,7 +530,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 for (int i = 0; i < est.passBreakdown.Count; i++)
                 {
                     var passLabel = new Label("• " + est.passBreakdown[i]);
-                    passLabel.style.fontSize = 11f;
+                    passLabel.AddToClassList("meta-label");
                     card.Add(passLabel);
                 }
             }
@@ -331,47 +538,10 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             if (est.exceedsTierThermalEnvelope)
             {
                 var warn = new HelpBox(
-                    $"THERMAL ENVELOPE EXCEEDED: {est.bandwidthGbpsAt60Fps:F2} GB/s exceeds the sustained budget ({TbdrBandwidthAuditor.GetSustainedBandwidthBudgetGbps(tier):F1} GB/s) for {tier}. Click 'Auto-Tune URP for SoC Budget' to remediate.",
+                    $"THERMAL ENVELOPE EXCEEDED: {est.bandwidthGbpsAt60Fps:F2} GB/s exceeds the sustained budget ({TbdrBandwidthAuditor.GetSustainedBandwidthBudgetGbps(tier):F1} GB/s) for {tier}. Click 'Auto-Tune URP & RTs' to remediate.",
                     HelpBoxMessageType.Warning);
-                warn.style.marginTop = 4f;
                 card.Add(warn);
             }
-
-            return card;
-        }
-
-        private static VisualElement BuildRenderTextureFindingCard(RenderTextureBandwidthFinding f)
-        {
-            var card = new VisualElement { name = $"rt-card-{f.textureName}" };
-            card.style.marginBottom = 6f;
-            card.style.paddingTop = 6f;
-            card.style.paddingBottom = 6f;
-            card.style.paddingLeft = 8f;
-            card.style.paddingRight = 8f;
-            card.style.borderLeftWidth = 4f;
-            card.style.borderLeftColor = f.hasUnresolvedMultisamplePenalty
-                ? new Color(0.88f, 0.24f, 0.24f, 1f)
-                : (f.hasDepthStorePenalty ? new Color(0.92f, 0.62f, 0.16f, 1f) : new Color(0.24f, 0.76f, 0.42f, 1f));
-            card.style.backgroundColor = new Color(0.21f, 0.21f, 0.23f, 1f);
-
-            var title = new Label($"{f.textureName} ({f.width}x{f.height}, MSAA {f.antiAliasing}x, {f.colorFormat})");
-            card.Add(title);
-
-            float gbps60 = (f.estimatedTileStoreMegabytesPerFrame * 60f) / 1024f;
-            var trafficBar = new ProgressBar
-            {
-                lowValue = 0f,
-                highValue = 4.5f,
-                value = Math.Min(4.5f, gbps60),
-                title = $"Tile Flush: {f.estimatedTileStoreMegabytesPerFrame:F2} MB/frame ({gbps60:F2} GB/s | ~{f.estimatedDramPowerMilliwattsAt60Fps:F0} mW @ 60 FPS)"
-            };
-            trafficBar.style.marginTop = 3f;
-            trafficBar.style.marginBottom = 3f;
-            card.Add(trafficBar);
-
-            var recLabel = new Label($"Recommendation: {f.recommendation}");
-            recLabel.style.whiteSpace = WhiteSpace.Normal;
-            card.Add(recLabel);
 
             return card;
         }
@@ -392,157 +562,35 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
 
             EditorGUILayout.Space(6f);
             EditorGUILayout.LabelField("Mobile Thermal, Frame-Pacing & TBDR Bandwidth Auditor", EditorStyles.boldLabel);
-            EditorGUILayout.HelpBox(
-                "Audits active RenderTextures & URP camera pipelines for Tile-Based Deferred Rendering (Mali / Adreno / Apple GPU) DRAM bandwidth hazards, estimates mW memory power draw, and inspects live MobileThermalHudOverlay telemetry.",
-                MessageType.Info);
-
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("Audit Active RenderTextures (TBDR Bandwidth)", GUILayout.Height(28f)))
-            {
-                RunTbdrAudit();
-            }
-
-            if (GUILayout.Button("Add Runtime HUD Overlay to Scene", GUILayout.Height(28f)))
-            {
-                AddHudToScene();
-            }
-
-            if (GUILayout.Button("Export Live Telemetry CSV, MD & MCP JSON", GUILayout.Height(28f)))
-            {
-                ExportLiveReports();
-            }
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.Space(8f);
-            DrawLivePlayModeSection();
-            EditorGUILayout.Space(8f);
-            DrawUrpPipelineSimulatorSection();
-            EditorGUILayout.Space(8f);
-            DrawTbdrAuditSection();
-        }
-
-        private void DrawLivePlayModeSection()
-        {
-            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            EditorGUILayout.LabelField("Live Play Mode Telemetry", EditorStyles.boldLabel);
-
-            var activeHud = FindFirstObjectByType<MobileThermalHudOverlay>();
-            if (activeHud == null || activeHud.Telemetry == null || activeHud.Telemetry.Count == 0)
-            {
-                EditorGUILayout.LabelField("Enter Play Mode with a MobileThermalHudOverlay in the scene to view live 1% / 0.1% low frame-pacing and OLS thermal slope metrics.");
-                EditorGUILayout.EndVertical();
-                return;
-            }
-
-            _simulatedTargetFps = EditorGUILayout.Slider("Target Frame Rate", _simulatedTargetFps, 30f, 120f);
-            TelemetrySummary sum = activeHud.Telemetry.ComputeSummary(_simulatedTargetFps);
-
-            EditorGUILayout.LabelField($"Dominant Bottleneck: {sum.dominantBottleneck} | Thermal State: {sum.thermalState} (Slope: {sum.thermalDriftSlopeMsPerSec:+0.000;-0.000;0.000} ms/s)");
-            EditorGUILayout.LabelField($"Avg FPS: {sum.avgFps:F1} | 1% Low: {sum.onePercentLowFps:F1} FPS | 0.1% Low: {sum.pointOnePercentLowFps:F1} FPS");
-            EditorGUILayout.LabelField($"Frame Time: {sum.avgFrameMs:F2} ms (Median: {sum.p50FrameMs:F2} ms | P95: {sum.p95FrameMs:F2} ms | P99: {sum.p99FrameMs:F2} ms | Jitter σ: {sum.frameTimeJitterStdDevMs:F2} ms)");
-            EditorGUILayout.LabelField($"Peak Thermal Load: {(sum.peakThermalLoad * 100f):F0}% | VSync Misses: {sum.vsyncMissFrames}/{sum.sampleCount} (Max Streak: {sum.longestVSyncDropStreak}) | GC Spike Frames: {sum.gcAllocationSpikeFrames}");
-            EditorGUILayout.EndVertical();
-
-            if (Application.isPlaying)
-                Repaint();
-        }
-
-        private void DrawUrpPipelineSimulatorSection()
-        {
-            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            EditorGUILayout.LabelField("URP Mobile Camera Pipeline Bandwidth & Power Simulator", EditorStyles.boldLabel);
-
-            EditorGUILayout.BeginHorizontal();
-            _simWidth = EditorGUILayout.IntField("Width", _simWidth);
-            _simHeight = EditorGUILayout.IntField("Height", _simHeight);
-            _simMsaa = EditorGUILayout.IntField("MSAA Samples", _simMsaa);
-            _simShadowRes = EditorGUILayout.IntField("Shadow Atlas", _simShadowRes);
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.BeginHorizontal();
-            _simSocTier = (MobileSoCTier)EditorGUILayout.EnumPopup("Target SoC Tier", _simSocTier);
-            _simColorFormat = (GraphicsFormat)EditorGUILayout.EnumPopup("Color Format", _simColorFormat);
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.BeginHorizontal();
-            _simDepthTex = EditorGUILayout.ToggleLeft("Require _CameraDepthTexture", _simDepthTex);
-            _simOpaqueTex = EditorGUILayout.ToggleLeft("Require _CameraOpaqueTexture", _simOpaqueTex);
-            _simBloom = EditorGUILayout.ToggleLeft("URP Bloom Enabled", _simBloom);
-            EditorGUILayout.EndHorizontal();
-
-            if (GUILayout.Button("Recalculate URP Pipeline Bandwidth & DRAM Power", GUILayout.Height(24f)))
-            {
-                RecalculatePipelineSimulation();
-            }
-
-            if (_pipelineEstimate.passBreakdown != null)
-            {
-                EditorGUILayout.LabelField(
-                    $"Total Frame Traffic: {_pipelineEstimate.totalMegabytesPerFrame:F2} MB/frame | " +
-                    $"@ 60 FPS: {_pipelineEstimate.bandwidthGbpsAt60Fps:F2} GB/s (~{_pipelineEstimate.estimatedDramPowerMilliwattsAt60Fps:F0} mW LPDDR Power) | " +
-                    $"@ 120 FPS: {_pipelineEstimate.bandwidthGbpsAt120Fps:F2} GB/s",
-                    EditorStyles.boldLabel);
-
-                for (int i = 0; i < _pipelineEstimate.passBreakdown.Count; i++)
-                {
-                    EditorGUILayout.LabelField("• " + _pipelineEstimate.passBreakdown[i], EditorStyles.wordWrappedMiniLabel);
-                }
-
-                if (_pipelineEstimate.optimizationAdvice != null)
-                {
-                    for (int i = 0; i < _pipelineEstimate.optimizationAdvice.Count; i++)
-                    {
-                        EditorGUILayout.LabelField("→ " + _pipelineEstimate.optimizationAdvice[i], EditorStyles.wordWrappedMiniLabel);
-                    }
-                }
-
-                if (_pipelineEstimate.exceedsTierThermalEnvelope)
-                {
-                    EditorGUILayout.HelpBox(
-                        $"THERMAL ENVELOPE EXCEEDED: {_pipelineEstimate.bandwidthGbpsAt60Fps:F2} GB/s exceeds the sustained budget ({TbdrBandwidthAuditor.GetSustainedBandwidthBudgetGbps(_simSocTier):F1} GB/s) for {_simSocTier}.",
-                        MessageType.Warning);
-                }
-            }
-            EditorGUILayout.EndVertical();
-        }
-
-        private void DrawTbdrAuditSection()
-        {
-            if (_lastAuditReport == null) return;
-
-            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            EditorGUILayout.LabelField("TBDR Memory Bandwidth Audit Report (Allocated RenderTextures)", EditorStyles.boldLabel);
-            EditorGUILayout.LabelField(
-                $"RenderTextures Audited: {_lastAuditReport.totalRenderTexturesAudited} | " +
-                $"Est. DRAM Traffic @ 60 FPS: {_lastAuditReport.estimatedTotalBandwidthGbpsAt60Fps:F2} GB/s (~{_lastAuditReport.estimatedDramPowerMilliwattsAt60Fps:F0} mW) | " +
-                $"@ 120 FPS: {_lastAuditReport.estimatedTotalBandwidthGbpsAt120Fps:F2} GB/s");
-
-            if (_lastAuditReport.estimatedTotalBandwidthGbpsAt60Fps > 4.5f)
-            {
-                EditorGUILayout.HelpBox(
-                    "WARNING: Estimated RenderTexture DRAM write/read traffic exceeds 4.5 GB/s at 60 FPS. On mid-range mobile SoCs, external memory bandwidth above ~4.5 GB/s causes severe battery drain and thermal throttling within 8-12 minutes.",
-                    MessageType.Warning);
-            }
-
             _scrollPos = EditorGUILayout.BeginScrollView(_scrollPos);
             foreach (var f in GetFilteredFindings())
             {
-                EditorGUILayout.BeginVertical(GUI.skin.box);
-                EditorGUILayout.LabelField(
-                    $"{f.textureName} ({f.width}x{f.height}, MSAA {f.antiAliasing}x, {f.colorFormat})",
-                    EditorStyles.boldLabel);
-                EditorGUILayout.LabelField(
-                    $"Est. Tile Flush Traffic: {f.estimatedTileStoreMegabytesPerFrame:F2} MB/frame ({(f.estimatedTileStoreMegabytesPerFrame * 60f / 1024f):F2} GB/s | ~{f.estimatedDramPowerMilliwattsAt60Fps:F0} mW @ 60 FPS)");
-                EditorGUILayout.LabelField($"Recommendation: {f.recommendation}", EditorStyles.wordWrappedMiniLabel);
-                EditorGUILayout.EndVertical();
+                EditorGUILayout.LabelField($"{f.textureName} ({f.width}x{f.height}) — {f.recommendation}");
             }
             EditorGUILayout.EndScrollView();
-            EditorGUILayout.EndVertical();
         }
 
         private void RunTbdrAudit()
         {
             _lastAuditReport = TbdrBandwidthAuditor.AuditActiveRenderTextures();
+        }
+
+        private void SyncFromActiveUrpOrRecalculate()
+        {
+            LiveUrpAssetAuditResult live = MobileUrpAndAstcAuditor.AuditActiveUrpAsset(null, _simWidth, _simHeight, _simSocTier);
+            if (live.hasActiveUrpAsset)
+            {
+                _simMsaa = live.msaaSampleCount;
+                _simColorFormat = !live.supportsHdr
+                    ? GraphicsFormat.R8G8B8A8_SRGB
+                    : (live.is64BitHdrColorBuffer ? GraphicsFormat.R16G16B16A16_SFloat : GraphicsFormat.B10G11R11_UFloatPack32);
+                _simDepthTex = live.supportsCameraDepthTexture;
+                _simOpaqueTex = live.supportsCameraOpaqueTexture;
+                _simShadowRes = live.mainLightShadowmapResolution;
+                _pipelineEstimate = live.estimatedBandwidth;
+                return;
+            }
+            RecalculatePipelineSimulation();
         }
 
         private void RecalculatePipelineSimulation()
@@ -561,7 +609,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
 
         private static void AddHudToScene()
         {
-            var existing = FindFirstObjectByType<MobileThermalHudOverlay>();
+            var existing = FindAnyObjectByType<MobileThermalHudOverlay>();
             if (existing != null)
             {
                 Selection.activeGameObject = existing.gameObject;
@@ -583,7 +631,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             if (_lastAuditReport == null)
                 RunTbdrAudit();
 
-            var activeHud = FindFirstObjectByType<MobileThermalHudOverlay>();
+            var activeHud = FindAnyObjectByType<MobileThermalHudOverlay>();
             TelemetrySummary? liveSum = (activeHud != null && activeHud.Telemetry != null && activeHud.Telemetry.Count > 0)
                 ? activeHud.Telemetry.ComputeSummary(_simulatedTargetFps)
                 : (TelemetrySummary?)null;

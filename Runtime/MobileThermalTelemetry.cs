@@ -34,6 +34,8 @@ namespace YusufOkuducu.MobileThermalProfiler
         public float cpuRenderThreadMs;
         public float gpuFrameTimeMs;
         public float thermalHeadroomNormalized; // 0.0 (cool) -> 1.0+ (throttling)
+        public float batteryTemperatureCelsius;
+        public float batteryCurrentMilliamps;
         public long allocatedMemoryBytes;
         public long monoHeapBytes;
         public BottleneckKind bottleneck;
@@ -57,6 +59,8 @@ namespace YusufOkuducu.MobileThermalProfiler
         public float avgRenderThreadMs;
         public float avgGpuMs;
         public float peakThermalLoad;
+        public float peakBatteryTemperatureCelsius;
+        public float avgBatteryCurrentMilliamps;
         public float thermalDriftSlopeMsPerSec;
         public MobileThermalState thermalState;
         public int thermalThrottleFrames;
@@ -65,12 +69,13 @@ namespace YusufOkuducu.MobileThermalProfiler
         public int gcAllocationSpikeFrames;
         public long totalMonoHeapDeltaBytes;
         public BottleneckKind dominantBottleneck;
+        public string thermalProviderSource;
     }
 
     /// <summary>
     /// Zero-allocation circular buffer and statistical analyzer for Mobile Frame Pacing,
-    /// Thermal Throttling frequency drift (OLS slope regression), VSync drop streaks, GC pressure,
-    /// and CPU/GPU FrameTimingManager breakdown.
+    /// Android ADPF / iOS ThermalState hardware headroom, DVFS frequency drift (OLS slope regression),
+    /// VSync drop streaks, GC pressure, and CPU/GPU FrameTimingManager breakdown.
     /// </summary>
     public sealed class MobileThermalTelemetry
     {
@@ -81,9 +86,12 @@ namespace YusufOkuducu.MobileThermalProfiler
         private int _count;
         private float _baselineGpuMs;
         private int _baselineSamplesCollected;
+        private string _lastThermalSource = "FrameTimingDVFS";
 
         public int Capacity => _ringBuffer.Length;
         public int Count => _count;
+        public float BaselineGpuMs => _baselineGpuMs;
+        public int BaselineSamplesCollected => _baselineSamplesCollected;
 
         public MobileThermalTelemetry(int capacity = 600)
         {
@@ -96,6 +104,16 @@ namespace YusufOkuducu.MobileThermalProfiler
         {
             _head = 0;
             _count = 0;
+            ResetGpuBaseline();
+        }
+
+        /// <summary>
+        /// Resets the early-session GPU baseline without clearing historical samples.
+        /// Call when transitioning between scenes of different visual complexity so heavier levels
+        /// are not misclassified as DVFS thermal clock throttling.
+        /// </summary>
+        public void ResetGpuBaseline()
+        {
             _baselineGpuMs = 0f;
             _baselineSamplesCollected = 0;
         }
@@ -104,7 +122,10 @@ namespace YusufOkuducu.MobileThermalProfiler
         /// Captures the current frame's timing and thermal state without allocating GC memory.
         /// Call once per frame from Update or LateUpdate.
         /// </summary>
-        public FrameTelemetrySample CaptureFrame(float targetFrameRate = 60f, float externalThermalNormalized = -1f)
+        public FrameTelemetrySample CaptureFrame(
+            float targetFrameRate = 60f,
+            float externalThermalNormalized = -1f,
+            IMobileThermalProvider thermalProvider = null)
         {
             FrameTimingManager.CaptureFrameTimings();
             uint numTimings = FrameTimingManager.GetLatestTimings(1, _frameTimings);
@@ -122,7 +143,6 @@ namespace YusufOkuducu.MobileThermalProfiler
                 if (ft.gpuFrameTime > 0) gpuTime = SanitizeMs((float)ft.gpuFrameTime);
             }
 
-            // Establish early-session GPU baseline to detect thermal clock frequency drop (DVFS drift)
             if (gpuTime > 0.1f && _baselineSamplesCollected < 120)
             {
                 _baselineGpuMs = (_baselineGpuMs * _baselineSamplesCollected + gpuTime) / (_baselineSamplesCollected + 1);
@@ -130,9 +150,25 @@ namespace YusufOkuducu.MobileThermalProfiler
             }
 
             float safeTargetFps = SanitizeTargetFps(targetFrameRate);
+            float batteryTempC = 0f;
+            float batteryCurrentMa = 0f;
+            float resolvedExternalThermal = externalThermalNormalized;
 
-            float thermalLoad = (!float.IsNaN(externalThermalNormalized) && !float.IsInfinity(externalThermalNormalized) && externalThermalNormalized >= 0f)
-                ? Mathf.Clamp01(externalThermalNormalized)
+            if (thermalProvider != null && resolvedExternalThermal < 0f)
+            {
+                NativeThermalSnapshot nativeSnap = thermalProvider.PollThermalSnapshot(Time.unscaledTime);
+                if (nativeSnap.isSupported)
+                {
+                    resolvedExternalThermal = nativeSnap.thermalHeadroomNormalized;
+                    batteryTempC = SanitizeMs(nativeSnap.batteryTemperatureCelsius);
+                    batteryCurrentMa = SanitizeMs(nativeSnap.batteryCurrentMilliamps);
+                    if (!string.IsNullOrEmpty(nativeSnap.providerSource))
+                        _lastThermalSource = nativeSnap.providerSource;
+                }
+            }
+
+            float thermalLoad = (!float.IsNaN(resolvedExternalThermal) && !float.IsInfinity(resolvedExternalThermal) && resolvedExternalThermal >= 0f)
+                ? Mathf.Clamp01(resolvedExternalThermal)
                 : EstimateThermalDrift(gpuTime, dtMs, safeTargetFps);
 
             float targetBudgetMs = 1000f / safeTargetFps;
@@ -145,6 +181,8 @@ namespace YusufOkuducu.MobileThermalProfiler
                 cpuRenderThreadMs = cpuRender,
                 gpuFrameTimeMs = gpuTime,
                 thermalHeadroomNormalized = thermalLoad,
+                batteryTemperatureCelsius = batteryTempC,
+                batteryCurrentMilliamps = batteryCurrentMa,
                 allocatedMemoryBytes = Math.Max(0L, Profiler.GetTotalAllocatedMemoryLong()),
                 monoHeapBytes = Math.Max(0L, Profiler.GetMonoUsedSizeLong()),
                 bottleneck = ClassifyBottleneck(dtMs, cpuMain, cpuRender, gpuTime, thermalLoad, targetBudgetMs)
@@ -161,6 +199,8 @@ namespace YusufOkuducu.MobileThermalProfiler
             sample.cpuRenderThreadMs = SanitizeMs(sample.cpuRenderThreadMs);
             sample.gpuFrameTimeMs = SanitizeMs(sample.gpuFrameTimeMs);
             sample.thermalHeadroomNormalized = SanitizeMs(sample.thermalHeadroomNormalized);
+            sample.batteryTemperatureCelsius = SanitizeMs(sample.batteryTemperatureCelsius);
+            sample.batteryCurrentMilliamps = SanitizeMs(sample.batteryCurrentMilliamps);
             if (sample.allocatedMemoryBytes < 0) sample.allocatedMemoryBytes = 0;
             if (sample.monoHeapBytes < 0) sample.monoHeapBytes = 0;
 
@@ -181,7 +221,11 @@ namespace YusufOkuducu.MobileThermalProfiler
 
         public TelemetrySummary ComputeSummary(float targetFps = 60f)
         {
-            var summary = new TelemetrySummary { sampleCount = _count };
+            var summary = new TelemetrySummary
+            {
+                sampleCount = _count,
+                thermalProviderSource = _lastThermalSource
+            };
             if (_count == 0) return summary;
 
             float safeTargetFps = SanitizeTargetFps(targetFps);
@@ -190,6 +234,9 @@ namespace YusufOkuducu.MobileThermalProfiler
             float sumRenderMs = 0f;
             float sumGpuMs = 0f;
             float maxThermal = 0f;
+            float maxBatteryTempC = 0f;
+            float sumBatteryMa = 0f;
+            int batteryCurrentSamples = 0;
             int thermalFrames = 0;
             int vsyncMisses = 0;
             int currentDropStreak = 0;
@@ -200,7 +247,6 @@ namespace YusufOkuducu.MobileThermalProfiler
             float budgetMs = (1000f / safeTargetFps) * 1.15f;
             Span<int> bottleneckCounts = stackalloc int[6];
 
-            // Variables for Ordinary Least Squares (OLS) thermal drift slope (ms per second of elapsed time)
             double elapsedSec = 0.0;
             double sumX = 0.0;
             double sumY = 0.0;
@@ -225,6 +271,14 @@ namespace YusufOkuducu.MobileThermalProfiler
                 if (s.thermalHeadroomNormalized >= 0.85f)
                     thermalFrames++;
 
+                if (s.batteryTemperatureCelsius > maxBatteryTempC)
+                    maxBatteryTempC = s.batteryTemperatureCelsius;
+                if (s.batteryCurrentMilliamps > 0f)
+                {
+                    sumBatteryMa += s.batteryCurrentMilliamps;
+                    batteryCurrentSamples++;
+                }
+
                 if (dt > budgetMs)
                 {
                     vsyncMisses++;
@@ -243,7 +297,7 @@ namespace YusufOkuducu.MobileThermalProfiler
                     if (monoDelta > 0)
                     {
                         positiveMonoDeltaSum += monoDelta;
-                        if (monoDelta >= 32 * 1024) // >= 32 KB allocation in a single frame
+                        if (monoDelta >= 32 * 1024)
                             gcSpikeFrames++;
                     }
                     prevMonoBytes = s.monoHeapBytes;
@@ -285,6 +339,8 @@ namespace YusufOkuducu.MobileThermalProfiler
             summary.avgRenderThreadMs = sumRenderMs / _count;
             summary.avgGpuMs = sumGpuMs / _count;
             summary.peakThermalLoad = maxThermal;
+            summary.peakBatteryTemperatureCelsius = maxBatteryTempC;
+            summary.avgBatteryCurrentMilliamps = batteryCurrentSamples > 0 ? (sumBatteryMa / batteryCurrentSamples) : 0f;
             summary.thermalThrottleFrames = thermalFrames;
             summary.vsyncMissFrames = vsyncMisses;
             summary.longestVSyncDropStreak = maxDropStreak;
@@ -390,8 +446,8 @@ namespace YusufOkuducu.MobileThermalProfiler
 
         public string ExportToCsv()
         {
-            var sb = new StringBuilder(_count * 64 + 128);
-            sb.AppendLine("frame,dt_ms,cpu_main_ms,cpu_render_ms,gpu_ms,thermal_norm,alloc_mb,mono_mb,bottleneck");
+            var sb = new StringBuilder(_count * 80 + 160);
+            sb.AppendLine("frame,dt_ms,cpu_main_ms,cpu_render_ms,gpu_ms,thermal_norm,battery_c,battery_ma,alloc_mb,mono_mb,bottleneck");
             for (int i = 0; i < _count; i++)
             {
                 FrameTelemetrySample s = GetSampleChronological(i);
@@ -401,6 +457,8 @@ namespace YusufOkuducu.MobileThermalProfiler
                   .Append(s.cpuRenderThreadMs.ToString("F3", CultureInfo.InvariantCulture)).Append(',')
                   .Append(s.gpuFrameTimeMs.ToString("F3", CultureInfo.InvariantCulture)).Append(',')
                   .Append(s.thermalHeadroomNormalized.ToString("F3", CultureInfo.InvariantCulture)).Append(',')
+                  .Append(s.batteryTemperatureCelsius.ToString("F1", CultureInfo.InvariantCulture)).Append(',')
+                  .Append(s.batteryCurrentMilliamps.ToString("F1", CultureInfo.InvariantCulture)).Append(',')
                   .Append((s.allocatedMemoryBytes / (1024f * 1024f)).ToString("F2", CultureInfo.InvariantCulture)).Append(',')
                   .Append((s.monoHeapBytes / (1024f * 1024f)).ToString("F2", CultureInfo.InvariantCulture)).Append(',')
                   .AppendLine(s.bottleneck.ToString());
@@ -412,12 +470,17 @@ namespace YusufOkuducu.MobileThermalProfiler
         {
             float safeFps = SanitizeTargetFps(targetFps);
             TelemetrySummary s = ComputeSummary(safeFps);
-            var sb = new StringBuilder(512);
+            var sb = new StringBuilder(640);
             sb.AppendLine("# Mobile Thermal & Frame-Pacing Telemetry Report");
             sb.AppendLine();
             sb.AppendLine($"- **Samples Analyzed**: {s.sampleCount} (Target: {safeFps.ToString("F0", CultureInfo.InvariantCulture)} FPS)");
+            sb.AppendLine($"- **Thermal Source**: `{s.thermalProviderSource ?? "FrameTimingDVFS"}`");
             sb.AppendLine($"- **Dominant Bottleneck**: `{s.dominantBottleneck}`");
             sb.AppendLine($"- **Thermal State**: `{s.thermalState}` (Peak Load: {(s.peakThermalLoad * 100f).ToString("F1", CultureInfo.InvariantCulture)}%, Drift Slope: {s.thermalDriftSlopeMsPerSec.ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture)} ms/s)");
+            if (s.peakBatteryTemperatureCelsius > 0f || s.avgBatteryCurrentMilliamps > 0f)
+            {
+                sb.AppendLine($"- **Battery Telemetry**: Peak {s.peakBatteryTemperatureCelsius.ToString("F1", CultureInfo.InvariantCulture)} °C | Avg Current {s.avgBatteryCurrentMilliamps.ToString("F0", CultureInfo.InvariantCulture)} mA");
+            }
             sb.AppendLine($"- **Average FPS**: {s.avgFps.ToString("F1", CultureInfo.InvariantCulture)} FPS ({s.avgFrameMs.ToString("F2", CultureInfo.InvariantCulture)} ms)");
             sb.AppendLine($"- **1% Low FPS (P99)**: {s.onePercentLowFps.ToString("F1", CultureInfo.InvariantCulture)} FPS ({s.p99FrameMs.ToString("F2", CultureInfo.InvariantCulture)} ms)");
             sb.AppendLine($"- **0.1% Low FPS (P99.9)**: {s.pointOnePercentLowFps.ToString("F1", CultureInfo.InvariantCulture)} FPS ({s.p99_9FrameMs.ToString("F2", CultureInfo.InvariantCulture)} ms)");

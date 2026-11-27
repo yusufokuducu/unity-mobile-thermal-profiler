@@ -2,27 +2,22 @@
 
 All notable changes to `com.yusufokuducu.mobile-thermal-profiler` are documented in this file.
 
-## [1.2.0] - 2026-11-18
+## [2.0.0] - 2026-11-26
 
 ### Added
-- **Modern UI Toolkit (`CreateGUI`) LPDDR Bandwidth & Thermal Budget Heatmap Dashboard**:
-  - Upgraded `ThermalBandwidthProfilerWindow` with `UnityEngine.UIElements` (`VisualElement`, `ProgressBar` thermal envelope gauge, per-RenderTexture tile-flush traffic bars, interactive search filter, and one-click URP SoC Auto-Tune) while maintaining seamless `OnGUI` fallback compatibility.
-- **MCP (Model Context Protocol) & AI Agent JSON-RPC 2.0 Bridge (`MobileThermalProfilerMcpBridge`)**:
-  - Full JSON-RPC 2.0 server dispatcher (`HandleJsonRpcRequest`) supporting `initialize`, `tools/list`, and `tools/call` for AI coding assistants (Cursor, Claude, Antigravity).
-  - Implemented `thermal_profiler.audit_render_textures`, `thermal_profiler.simulate_urp_pipeline`, `thermal_profiler.autotune_urp_pipeline`, and `thermal_profiler.autofix_render_textures`.
-  - Added automated remediation (`AutoFixRenderTextures` and `AutoTuneUrpPipelineForSoCTier`) that disables `bindTextureMS`, converts 64-bit `R16G16B16A16_SFloat` buffers to `B10G11R11_UFloatPack32`, disables `_CameraOpaqueTexture` / `_CameraDepthTexture` tile flushes, and scales shadow atlases to fit target SoC thermal budgets.
-  - Added `MobileThermalProfilerCli.RunMcpAuditJson()` batchmode entrypoint exporting `Logs/MobileThermalProfilerMcpReport.json`.
-- **GitHub Actions CI & OpenUPM Metadata**:
-  - Added `.github/workflows/ci.yml` running the standalone `.NET 8` NUnit test suite on every push and pull request.
-  - Added OpenUPM-compliant metadata (`documentationUrl`, `changelogUrl`, `licensesUrl`) to `package.json`.
-
-## [1.1.0] - 2026-11-18
+- **Hardware OS Thermal Bridges (`MobileNativeThermalBridge` & `MobileThermalBridgeIOS.mm`)**: Android ADPF (`PowerManager` listener + `1.5s` rate-limited `getThermalHeadroom` + `BatteryManager` `°C`/`mA`), iOS `NSProcessInfoThermalStateDidChangeNotification`, and Unity `AdaptivePerformance` integration.
+- **Live `UniversalRenderPipelineAsset` Inspector & Undo-Safe Auto-Tuner + ASTC Mobile Texture Auditor (`MobileUrpAndAstcAuditor`)**.
+- **Dual-Channel Live MCP Server**: Unity 6 `com.unity.pipeline` `[CliCommand]` bindings (`MobileThermalPipelineCommands`) + loopback `127.0.0.1` Streamable HTTP server (`MobileThermalMcpLiveServer`) with `Origin`/`Host`/Bearer guards, main-thread queue, `notifications/*`, `ping`, `resources/list`, and path-traversal protection.
+- **Virtualized UI Toolkit & Painter2D**: `MultiColumnListView` (20,000+ rows), Light/Dark `ThermalProfilerTheme.uss`, and `ThermalSparklineGraphElement` (`Painter2D`).
+- **CI Quality Gates & Samples**: `-failOnCritical` / `-socTier` / `-budgetGbps` CLI exit gates, `Samples~/MobileThermalDemo`, and complete Unity `.meta` GUID files.
 
 ### Fixed
-- Hardened `MobileThermalTelemetry` against `NaN`, `Infinity`, and negative frame-timing or memory inputs.
-- Sanitized `targetFps` across `CaptureFrame`, `ComputeSummary`, and `ExportSummaryToMarkdown`.
+- Filtered Unity Editor internal `SceneView`/`GameView`/`Preview` RenderTextures out of `AuditActiveRenderTextures` and `AutoFixRenderTextures`.
+- Added `RenderTexture.memorylessMode` (`Depth`/`Color`/`MSAA`) inspection and `RenderTextureMemoryless.Depth` auto-remediation.
+- Fixed Unity 6000.6 `RenderTexture` constructor and `EditorWindow` instantiation in EditMode tests, and added automatic GPU baseline reset on `SceneManager.activeSceneChanged`.
+
+## [1.2.0] - 2026-11-18
+- Added UI Toolkit bandwidth heatmaps, MCP JSON-RPC 2.0 auto-fix bridge, and GitHub Actions CI.
 
 ## [1.0.0] - 2026-11-18
-
-### Added
-- Initial release of `MobileThermalTelemetry`, `TbdrBandwidthAuditor`, `MobileThermalHudOverlay`, `ThermalBandwidthProfilerWindow`, and `MobileThermalProfilerCli`.
+- Initial release.
