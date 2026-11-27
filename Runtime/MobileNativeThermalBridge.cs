@@ -316,12 +316,31 @@ namespace YusufOkuducu.MobileThermalProfiler
             return cachedHeadroom;
         }
 
+        public static Type ResolveAdaptivePerformanceHolderType()
+        {
+            // Unity 6 moved Holder into UnityEngine.AdaptivePerformanceModule; Unity 2022.3 kept it in Unity.AdaptivePerformance.
+            Type holderType =
+                Type.GetType("UnityEngine.AdaptivePerformance.Holder, UnityEngine.AdaptivePerformanceModule") ??
+                Type.GetType("UnityEngine.AdaptivePerformance.Holder, Unity.AdaptivePerformance");
+            if (holderType != null)
+                return holderType;
+
+            var assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            for (int i = 0; i < assemblies.Length; i++)
+            {
+                holderType = assemblies[i].GetType("UnityEngine.AdaptivePerformance.Holder", throwOnError: false);
+                if (holderType != null)
+                    return holderType;
+            }
+            return null;
+        }
+
         private static bool TryPollAdaptivePerformance(out NativeThermalSnapshot snapshot)
         {
             snapshot = default;
             try
             {
-                Type holderType = Type.GetType("UnityEngine.AdaptivePerformance.Holder, Unity.AdaptivePerformance");
+                Type holderType = ResolveAdaptivePerformanceHolderType();
                 if (holderType == null)
                     return false;
 

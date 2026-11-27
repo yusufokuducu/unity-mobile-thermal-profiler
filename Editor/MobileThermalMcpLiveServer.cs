@@ -85,6 +85,8 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             EditorApplication.update += PumpMainThreadQueue;
             AssemblyReloadEvents.beforeAssemblyReload -= Stop;
             AssemblyReloadEvents.beforeAssemblyReload += Stop;
+            EditorApplication.quitting -= Stop;
+            EditorApplication.quitting += Stop;
 
             WriteDiscoveryFile();
             _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
@@ -99,6 +101,8 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             _isRunning = false;
             EditorApplication.update -= PumpMainThreadQueue;
             AssemblyReloadEvents.beforeAssemblyReload -= Stop;
+            EditorApplication.quitting -= Stop;
+            DeleteDiscoveryFile();
 
             try { _cts?.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
@@ -157,13 +161,21 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 return false;
 
             string trimmed = hostHeader.Trim();
-            int colon = trimmed.LastIndexOf(':');
-            string hostOnly = (colon > 0 && !trimmed.StartsWith("[", StringComparison.Ordinal))
-                ? trimmed.Substring(0, colon)
-                : trimmed;
+            string hostOnly;
+            if (trimmed.StartsWith("[", StringComparison.Ordinal))
+            {
+                int closeBracket = trimmed.IndexOf(']');
+                hostOnly = closeBracket > 1 ? trimmed.Substring(1, closeBracket - 1) : trimmed;
+            }
+            else
+            {
+                int colon = trimmed.LastIndexOf(':');
+                hostOnly = colon > 0 ? trimmed.Substring(0, colon) : trimmed;
+            }
 
             return string.Equals(hostOnly, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(hostOnly, "localhost", StringComparison.OrdinalIgnoreCase);
+                   string.Equals(hostOnly, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(hostOnly, "::1", StringComparison.OrdinalIgnoreCase);
         }
 
         private bool IsAuthorizedRequest(HttpListenerRequest req)
@@ -299,6 +311,19 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             catch
             {
                 // Ignore read-only working directories during standalone tests
+            }
+        }
+
+        private static void DeleteDiscoveryFile()
+        {
+            try
+            {
+                string discoveryPath = Path.Combine(Directory.GetCurrentDirectory(), "Temp", "mcp-mobile-thermal-profiler.json");
+                if (File.Exists(discoveryPath))
+                    File.Delete(discoveryPath);
+            }
+            catch
+            {
             }
         }
 

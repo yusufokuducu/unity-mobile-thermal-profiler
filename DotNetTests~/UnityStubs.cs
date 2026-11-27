@@ -85,8 +85,9 @@ namespace UnityEngine
                 depthStencilFormat = Experimental.Rendering.GraphicsFormat.D16_UNorm;
         }
 
+        public int ReleaseCallCount { get; private set; }
         public bool Create() { _created = true; return true; }
-        public void Release() { _created = false; }
+        public void Release() { _created = false; ReleaseCallCount++; }
         public bool IsCreated() => _created;
     }
 
@@ -366,6 +367,7 @@ namespace UnityEditor
     public static class EditorApplication
     {
         public static Action update;
+        public static Action quitting;
         public static void Exit(int returnValue) { }
     }
 
@@ -419,10 +421,12 @@ namespace UnityEditor
 
     public static class EditorUtility
     {
+        private static readonly HashSet<UnityEngine.Object> DirtyObjects = new HashSet<UnityEngine.Object>();
         public static bool DisplayDialog(string title, string message, string ok) => true;
         public static string SaveFilePanel(string title, string directory, string defaultName, string extension) => string.Empty;
         public static void RevealInFinder(string path) { }
-        public static void SetDirty(UnityEngine.Object target) { }
+        public static void SetDirty(UnityEngine.Object target) { if (target != null) DirtyObjects.Add(target); }
+        public static bool IsDirty(UnityEngine.Object target) => target != null && DirtyObjects.Contains(target);
         public static bool IsPersistent(UnityEngine.Object target) => false;
     }
 

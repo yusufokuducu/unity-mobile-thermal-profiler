@@ -285,22 +285,38 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
                 useMipMap = true,
                 autoGenerateMips = true
             };
+            var compliantRt = new RenderTexture(1920, 1080, 24, GraphicsFormat.B10G11R11_UFloatPack32)
+            {
+                name = "CompliantMinimapRT",
+                antiAliasing = 1,
+                bindTextureMS = false,
+                useMipMap = false,
+                autoGenerateMips = false,
+                memorylessMode = RenderTextureMemoryless.Depth
+            };
+            compliantRt.Create();
 
             try
             {
-                RenderTextureAutoFixReport rtFix = MobileThermalProfilerMcpBridge.AutoFixRenderTextures(new[] { heavyRt });
-                Assert.AreEqual(1, rtFix.totalInspected);
+                RenderTextureAutoFixReport rtFix = MobileThermalProfilerMcpBridge.AutoFixRenderTextures(new[] { heavyRt, compliantRt });
+                Assert.AreEqual(2, rtFix.totalInspected);
                 Assert.AreEqual(1, rtFix.modifiedCount);
                 Assert.AreEqual(4, rtFix.appliedFixes.Count);
+                Assert.IsFalse(EditorUtility.IsDirty(compliantRt));
+                Assert.IsTrue(compliantRt.IsCreated());
+#if !UNITY_5_3_OR_NEWER
+                Assert.AreEqual(0, compliantRt.ReleaseCallCount);
+#endif
                 Assert.IsFalse(heavyRt.bindTextureMS);
                 Assert.AreEqual(GraphicsFormat.B10G11R11_UFloatPack32, heavyRt.graphicsFormat);
                 Assert.IsFalse(heavyRt.autoGenerateMips);
                 Assert.AreNotEqual(RenderTextureMemoryless.None, heavyRt.memorylessMode & RenderTextureMemoryless.Depth);
-                Assert.Less(rtFix.bandwidthGbpsAfter, rtFix.bandwidthGbpsBefore * 0.20f);
+                Assert.Less(rtFix.bandwidthGbpsAfter, rtFix.bandwidthGbpsBefore * 0.35f);
                 Assert.Greater(rtFix.dramPowerMilliwattsSavedAt60Fps, 400f);
             }
             finally
             {
+                UnityEngine.Object.DestroyImmediate(compliantRt);
                 UnityEngine.Object.DestroyImmediate(heavyRt);
             }
 
@@ -421,6 +437,11 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
             string traversalRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""id"":13,""method"":""tools/call"",""params"":{""name"":""thermal_profiler.audit_astc_textures"",""arguments"":{""rootDirectory"":""../../etc""}}}");
             StringAssert.Contains("-32602", traversalRes);
+
+            // Host header guard checks IPv4, localhost, and IPv6 loopback while rejecting DNS rebinding domains
+            Assert.IsTrue(MobileThermalMcpLiveServer.IsAllowedHostHeader("127.0.0.1:51234"));
+            Assert.IsTrue(MobileThermalMcpLiveServer.IsAllowedHostHeader("[::1]:51234"));
+            Assert.IsFalse(MobileThermalMcpLiveServer.IsAllowedHostHeader("evil.rebind.attacker.com:51234"));
 
             // Live Loopback HTTP Server security & JSON-RPC round-trip (NUnit 3.5 void-compatible)
             Task.Run(async () =>

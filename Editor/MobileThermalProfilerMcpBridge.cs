@@ -147,46 +147,50 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 if (rt == null || rt.width <= 0 || rt.height <= 0)
                     continue;
 
+                bool needsMsaaFix = rt.bindTextureMS && rt.antiAliasing > 1;
+                bool needsHdrFix = TbdrBandwidthAuditor.GetBytesPerPixel(rt.graphicsFormat) >= 8;
+                bool needsMipFix = rt.useMipMap && rt.autoGenerateMips;
+                bool needsDepthMemorylessFix =
+                    TbdrBandwidthAuditor.GetBytesPerPixel(rt.depthStencilFormat) > 0 &&
+                    rt.width >= 1280 &&
+                    (rt.memorylessMode & RenderTextureMemoryless.Depth) == 0;
+
+                if (!needsMsaaFix && !needsHdrFix && !needsMipFix && !needsDepthMemorylessFix)
+                    continue;
+
                 Undo.RecordObject(rt, "Auto-Fix Mobile TBDR RenderTexture");
-                bool touched = false;
                 string rtName = string.IsNullOrEmpty(rt.name) ? $"RenderTexture[{i}]" : rt.name;
 
-                // Release active GPU surface before mutating descriptor fields to avoid Unity runtime warnings
+                // Release active GPU surface only when mutating descriptor fields so compliant RTs never lose pixels
                 bool wasCreated = rt.IsCreated();
                 if (wasCreated)
                     rt.Release();
 
-                if (rt.bindTextureMS && rt.antiAliasing > 1)
+                if (needsMsaaFix)
                 {
                     rt.bindTextureMS = false;
-                    touched = true;
                     report.appliedFixes.Add(
                         $"{rtName}: Disabled bindTextureMS ({rt.antiAliasing}x MSAA) to keep multisample resolve inside on-chip tile SRAM.");
                 }
 
-                if (TbdrBandwidthAuditor.GetBytesPerPixel(rt.graphicsFormat) >= 8)
+                if (needsHdrFix)
                 {
                     GraphicsFormat oldFmt = rt.graphicsFormat;
                     rt.graphicsFormat = GraphicsFormat.B10G11R11_UFloatPack32;
-                    touched = true;
                     report.appliedFixes.Add(
                         $"{rtName}: Converted HDR color format from {oldFmt} to B10G11R11_UFloatPack32 (-50% color DRAM bandwidth).");
                 }
 
-                if (rt.useMipMap && rt.autoGenerateMips)
+                if (needsMipFix)
                 {
                     rt.autoGenerateMips = false;
-                    touched = true;
                     report.appliedFixes.Add(
                         $"{rtName}: Disabled autoGenerateMips to eliminate per-frame mipmap DRAM read/write chain.");
                 }
 
-                if (TbdrBandwidthAuditor.GetBytesPerPixel(rt.depthStencilFormat) > 0 &&
-                    rt.width >= 1280 &&
-                    (rt.memorylessMode & RenderTextureMemoryless.Depth) == 0)
+                if (needsDepthMemorylessFix)
                 {
                     rt.memorylessMode |= RenderTextureMemoryless.Depth;
-                    touched = true;
                     report.appliedFixes.Add(
                         $"{rtName}: Enabled RenderTextureMemoryless.Depth to eliminate external DRAM depth store/load.");
                 }
@@ -194,11 +198,8 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
                 if (wasCreated)
                     rt.Create();
 
-                if (touched)
-                {
-                    EditorUtility.SetDirty(rt);
-                    report.modifiedCount++;
-                }
+                EditorUtility.SetDirty(rt);
+                report.modifiedCount++;
             }
 
             TbdrAuditReport after = TbdrBandwidthAuditor.AuditRenderTextures(textures);
