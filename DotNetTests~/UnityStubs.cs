@@ -317,8 +317,7 @@ namespace Unity.Pipeline.Commands
     {
         public bool MainThreadRequired { get; set; } = true;
         public string[] Tags { get; set; }
-        public CliCommandAttribute(string name, string description = "") { }
-        public CliCommandAttribute(string group, string name, string description = "") { }
+        public CliCommandAttribute(string name, string description) { }
     }
 
     [AttributeUsage(AttributeTargets.Parameter)]
@@ -426,6 +425,7 @@ namespace UnityEditor
         public static string SaveFilePanel(string title, string directory, string defaultName, string extension) => string.Empty;
         public static void RevealInFinder(string path) { }
         public static void SetDirty(UnityEngine.Object target) { if (target != null) DirtyObjects.Add(target); }
+        public static void ClearDirty(UnityEngine.Object target) { if (target != null) DirtyObjects.Remove(target); }
         public static bool IsDirty(UnityEngine.Object target) => target != null && DirtyObjects.Contains(target);
         public static bool IsPersistent(UnityEngine.Object target) => false;
     }

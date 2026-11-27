@@ -295,6 +295,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
                 memorylessMode = RenderTextureMemoryless.Depth
             };
             compliantRt.Create();
+            EditorUtility.ClearDirty(compliantRt);
 
             try
             {
@@ -417,7 +418,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Tests
             string initRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""id"":1,""method"":""initialize""}");
             StringAssert.Contains(@"""protocolVersion"":""2024-11-05""", initRes);
-            StringAssert.Contains(@"""version"":""2.0.0""", initRes);
+            StringAssert.Contains(@"""version"":""2.0.1""", initRes);
 
             // JSON-RPC Notification (no id) returns empty string
             string notifRes = MobileThermalProfilerMcpBridge.HandleJsonRpcRequest(

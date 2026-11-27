@@ -310,7 +310,7 @@ namespace YusufOkuducu.MobileThermalProfiler
 
             float baseColorMb = (pixels * colorBpp * 2f) / (1024f * 1024f);
             totalMb += baseColorMb;
-            breakdown.Add($"Main Camera Color Write + Display Read ({hdrOrLdrColorFormat}): {baseColorMb:F2} MB/frame");
+            breakdown.Add(string.Format(CultureInfo.InvariantCulture, "Main Camera Color Write + Display Read ({0}): {1:F2} MB/frame", hdrOrLdrColorFormat, baseColorMb));
 
             if (colorBpp >= 8)
             {
@@ -322,7 +322,7 @@ namespace YusufOkuducu.MobileThermalProfiler
                 int depthMultiplier = safeMsaa > 1 ? 3 : 2;
                 float depthCopyMb = (pixels * 4f * depthMultiplier) / (1024f * 1024f);
                 totalMb += depthCopyMb;
-                breakdown.Add($"_CameraDepthTexture Resolve & Sample: {depthCopyMb:F2} MB/frame");
+                breakdown.Add(string.Format(CultureInfo.InvariantCulture, "_CameraDepthTexture Resolve & Sample: {0:F2} MB/frame", depthCopyMb));
                 advice.Add("Disable Require Depth Texture on mobile URP cameras or use framebuffer fetch (subpass input) to keep depth in on-chip tile SRAM.");
             }
 
@@ -330,7 +330,7 @@ namespace YusufOkuducu.MobileThermalProfiler
             {
                 float opaqueCopyMb = (pixels * colorBpp * 2.25f) / (1024f * 1024f);
                 totalMb += opaqueCopyMb;
-                breakdown.Add($"_CameraOpaqueTexture Mid-Frame Tile Flush & Copy: {opaqueCopyMb:F2} MB/frame");
+                breakdown.Add(string.Format(CultureInfo.InvariantCulture, "_CameraOpaqueTexture Mid-Frame Tile Flush & Copy: {0:F2} MB/frame", opaqueCopyMb));
                 advice.Add("Avoid _CameraOpaqueTexture on TBDR GPUs; it splits the render pass and forces a full tile flush + reload from external DRAM.");
             }
 
@@ -339,14 +339,14 @@ namespace YusufOkuducu.MobileThermalProfiler
                 long shadowPixels = (long)shadowmapResolution * shadowmapResolution;
                 float shadowMb = (shadowPixels * 2f * 2f) / (1024f * 1024f);
                 totalMb += shadowMb;
-                breakdown.Add($"Shadowmap Atlas ({shadowmapResolution}x{shadowmapResolution}): {shadowMb:F2} MB/frame");
+                breakdown.Add(string.Format(CultureInfo.InvariantCulture, "Shadowmap Atlas ({0}x{0}): {1:F2} MB/frame", shadowmapResolution, shadowMb));
             }
 
             if (postProcessingBloomEnabled)
             {
                 float bloomMb = (pixels * colorBpp * 1.33f) / (1024f * 1024f);
                 totalMb += bloomMb;
-                breakdown.Add($"URP Bloom Downsample/Upsample Pyramid: {bloomMb:F2} MB/frame");
+                breakdown.Add(string.Format(CultureInfo.InvariantCulture, "URP Bloom Downsample/Upsample Pyramid: {0:F2} MB/frame", bloomMb));
             }
 
             float gbps60 = (totalMb * 60f) / 1024f;

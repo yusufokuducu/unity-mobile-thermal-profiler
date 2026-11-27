@@ -2,6 +2,15 @@
 
 All notable changes to `com.yusufokuducu.mobile-thermal-profiler` are documented in this file.
 
+## [2.0.1] - 2026-11-27
+
+### Fixed
+- **Unity `6000.6.0f1` & `com.unity.pipeline` `0.8.0-exp.1` Verification**:
+  - Pinned `versionDefines` to `com.unity.pipeline` `0.8.0-exp.1`, referenced `Unity.Pipeline.Attributes`, and fixed `[CliCommand]` attributes to the 2-argument signature with `Tags` (`thermal_profiler_audit`, `thermal_profiler_autotune_urp`, `thermal_profiler_autofix_rts`, `thermal_profiler_audit_astc`).
+  - Stopped counting `m_MainLightShadowmapResolution` bandwidth in `MobileUrpAndAstcAuditor` when `m_MainLightShadowsSupported` is `false`.
+  - Formatted `TbdrBandwidthAuditor` pass breakdown numbers with `CultureInfo.InvariantCulture` so non-US OS locales do not emit locale-specific decimal commas.
+  - Cleared initial in-memory dirty state (`EditorUtility.ClearDirty`) on newly instantiated `RenderTexture` test fixtures in Unity EditMode tests and tightened `.NET 8` `CliCommandAttribute` stubs.
+
 ## [2.0.0] - 2026-11-26
 
 ### Added

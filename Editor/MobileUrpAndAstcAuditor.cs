@@ -330,7 +330,10 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor
             msaa = Math.Max(1, ReadIntOrEnumMember(asset, t, flags, "msaaSampleCount", "m_MSAA", 1));
             depthTex = ReadBoolMember(asset, t, flags, "supportsCameraDepthTexture", "m_RequireDepthTexture", false);
             opaqueTex = ReadBoolMember(asset, t, flags, "supportsCameraOpaqueTexture", "m_RequireOpaqueTexture", false);
-            shadowRes = ReadIntOrEnumMember(asset, t, flags, "mainLightShadowmapResolution", "m_MainLightShadowmapResolution", 2048);
+            bool mainLightShadowsEnabled = ReadBoolMember(asset, t, flags, "supportsMainLightShadows", "m_MainLightShadowsSupported", true);
+            shadowRes = mainLightShadowsEnabled
+                ? ReadIntOrEnumMember(asset, t, flags, "mainLightShadowmapResolution", "m_MainLightShadowmapResolution", 2048)
+                : 0;
         }
 
         private static void WriteUrpProperties(

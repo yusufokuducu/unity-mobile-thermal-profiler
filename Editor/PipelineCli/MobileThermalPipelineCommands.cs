@@ -10,7 +10,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor.PipelineCli
     /// </summary>
     public static class MobileThermalPipelineCommands
     {
-        [CliCommand("thermal_profiler", "audit", "Run full TBDR RenderTexture & URP mobile bandwidth audit as JSON", MainThreadRequired = true)]
+        [CliCommand("thermal_profiler_audit", "Run full TBDR RenderTexture & URP mobile bandwidth audit as JSON", MainThreadRequired = true, Tags = new[] { "thermal_profiler" })]
         public static string AuditBandwidth(
             [CliArg("socTier", "Target MobileSoCTier (EntryLevelBudget, MidRangeMainstream, FlagshipHighEnd)")] string socTier = "MidRangeMainstream")
         {
@@ -19,7 +19,7 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor.PipelineCli
             return MobileThermalProfilerCli.RunMcpAuditJson(tier);
         }
 
-        [CliCommand("thermal_profiler", "autotune_urp", "Auto-tune the active UniversalRenderPipelineAsset for target mobile SoC budget", MainThreadRequired = true)]
+        [CliCommand("thermal_profiler_autotune_urp", "Auto-tune the active UniversalRenderPipelineAsset for target mobile SoC budget", MainThreadRequired = true, Tags = new[] { "thermal_profiler" })]
         public static string AutoTuneLiveUrp(
             [CliArg("socTier", "Target MobileSoCTier (EntryLevelBudget, MidRangeMainstream, FlagshipHighEnd)")] string socTier = "MidRangeMainstream")
         {
@@ -29,14 +29,14 @@ namespace YusufOkuducu.MobileThermalProfiler.Editor.PipelineCli
             return MobileThermalProfilerMcpBridge.SerializeAutoTuneReportJson(report);
         }
 
-        [CliCommand("thermal_profiler", "autofix_rts", "Auto-fix active non-Editor RenderTextures for on-chip TBDR tile resolve", MainThreadRequired = true)]
+        [CliCommand("thermal_profiler_autofix_rts", "Auto-fix active non-Editor RenderTextures for on-chip TBDR tile resolve", MainThreadRequired = true, Tags = new[] { "thermal_profiler" })]
         public static string AutoFixRenderTextures()
         {
             RenderTextureAutoFixReport fix = MobileThermalProfilerMcpBridge.AutoFixActiveProjectRenderTextures();
             return MobileThermalProfilerMcpBridge.SerializeRtAutoFixReportJson(fix);
         }
 
-        [CliCommand("thermal_profiler", "audit_astc", "Audit mobile Android/iOS TextureImporter ASTC compression compliance", MainThreadRequired = true)]
+        [CliCommand("thermal_profiler_audit_astc", "Audit mobile Android/iOS TextureImporter ASTC compression compliance", MainThreadRequired = true, Tags = new[] { "thermal_profiler" })]
         public static string AuditAstcTextures(
             [CliArg("folder", "Project-relative folder under Assets/")] string folder = "Assets")
         {

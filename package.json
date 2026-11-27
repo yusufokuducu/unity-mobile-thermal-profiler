@@ -1,6 +1,6 @@
 {
   "name": "com.yusufokuducu.mobile-thermal-profiler",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "displayName": "Mobile Thermal, Frame-Pacing & TBDR Bandwidth Profiler",
   "description": "Zero-allocation Android ADPF & iOS ThermalState hardware telemetry, FrameTimingManager 1%/0.1% low jitter analyzer, TBDR GPU (Mali/Adreno/Apple) Memoryless & URP Asset bandwidth auto-tuner, ASTC texture auditor, virtualized UI Toolkit Painter2D dashboard, and dual-channel Live MCP Server for Unity.",
   "unity": "2022.3",

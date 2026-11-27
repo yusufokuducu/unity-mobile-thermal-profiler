@@ -21,7 +21,7 @@ Zero-allocation hardware thermal telemetry (**Android ADPF**, **iOS `NSProcessIn
 - **Memoryless & Editor-Safe TBDR RenderTexture Auditor**:
   - Inspects `RenderTexture.memorylessMode` (`Depth`, `Color`, `MSAA`) and filters out Unity Editor internal `SceneView`/`GameView`/`Preview` buffers so viewport RTs are never polluted or mutated.
 - **Dual-Channel Live MCP Server (`unity mcp` `[CliCommand]` + Secure Loopback HTTP)**:
-  - Zero-config `[CliCommand]` tools when `com.unity.pipeline` is installed (`unity command thermal_profiler audit`, `autotune_urp`, `autofix_rts`, `audit_astc`).
+  - Zero-config `[CliCommand]` tools when `com.unity.pipeline` is installed (`unity command thermal_profiler_audit`, `thermal_profiler_autotune_urp`, `thermal_profiler_autofix_rts`, `thermal_profiler_audit_astc`).
   - Built-in `127.0.0.1` Streamable HTTP server (`MobileThermalMcpLiveServer`) with `Origin`/`Host` DNS-rebinding protection, cryptographic Bearer token auth, `notifications/initialized`, `ping`, `resources/list`, and main-thread `EditorApplication.update` dispatch.
 - **Virtualized 20,000+ Row `MultiColumnListView`, Light/Dark `.uss`, and Zero-GC `Painter2D` Sparklines**.
 
